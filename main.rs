@@ -11,9 +11,13 @@ use std::time::Duration;
 
 // Fernsteuerung: Protokoll, Agent (läuft in der App mit) und Remote-Fenster.
 mod agent;
+mod history;
 mod protocol;
 mod remote_ui;
 mod tls;
+mod updater;
+
+use history::HistoryEntry;
 
 /// Baut einen winget-Aufruf: ohne aufblitzendes Konsolenfenster (Windows)
 /// und ohne Eingabe, damit winget nie auf eine Rückfrage wartet.
@@ -569,261 +573,10 @@ fn terminal_line_color(line: &str) -> Color32 {
     }
 }
 
-/// Ein einzelner Eintrag im Versionsverlauf (entspricht einer veröffentlichten
-/// Version der App) - wird direkt im Code gepflegt, ganz ohne Git.
-struct AppVersion {
-    version: &'static str,
-    date: &'static str,
-    // Kurze Stichpunkte, was in dieser Version geändert/neu hinzugekommen ist.
-    changes: &'static [&'static str],
-}
-
-// Versionsverlauf der WingetApp, neueste Version zuerst.
-const VERSION_HISTORY: &[AppVersion] = &[
-    AppVersion {
-        version: "0.6.0",
-        date: "2026-11-03",
-        changes: &[
-            "Sicherheit: Die gesamte Fernsteuerung läuft jetzt verschlüsselt (TLS 1.3). Niemand \
-             im Netzwerk kann mehr mitlesen, welche Programme installiert werden, oder Befehle \
-             unterwegs verändern - auch die Netzwerk-Suche ist verschlüsselt.",
-            "Jeder Ziel-PC hat ein eigenes Sicherheits-Zertifikat (privater Schlüssel per Windows-DPAPI \
-             geschützt). Der Haupt-PC merkt sich dessen Fingerabdruck beim ersten Verbinden und warnt \
-             mit \"⚠ Zertifikat geändert\", falls sich ein anderes Gerät als dieser PC ausgibt - \
-             mit Knopf \"Zertifikat neu vertrauen\" für den Fall einer Neuinstallation.",
-            "Gegenseitige Anmeldung mit Channel Binding: Auch der Ziel-PC muss beweisen, dass er den \
-             Code kennt, und der Nachweis ist an das Zertifikat gebunden. Ein Angreifer dazwischen \
-             kann eine Anmeldung weder weiterreichen noch einen falschen Ziel-PC vortäuschen.",
-            "Neue Verbindungscodes sind länger (20 statt 16 Zeichen, 80 Bit). Bestehende Codes \
-             bleiben gültig. Eigene Passwörter (WINGET_AGENT_PASSWORD) brauchen mindestens 12 Zeichen.",
-            "Der Verbindungscode ist im Hauptfenster standardmäßig verborgen (\"👁 Anzeigen\"); \
-             Kopieren funktioniert weiterhin.",
-            "Zusätzliche globale Sperre: Nach 30 Fehlversuchen in 10 Minuten (egal von welchen \
-             IP-Adressen) ist die Anmeldung 5 Minuten für alle gesperrt.",
-            "Gespeicherte Codes werden mit zusätzlichem App-Schlüssel (DPAPI-Entropie) verschlüsselt; \
-             ältere Dateien werden automatisch umgestellt.",
-            "Wichtig: 0.6.0 ist nicht mit älteren Versionen kompatibel - bitte auf ALLEN PCs \
-             aktualisieren. Ältere Versionen werden in der Liste als \"ältere App-Version\" angezeigt.",
-        ],
-    },
-    AppVersion {
-        version: "0.5.4",
-        date: "2026-10-27",
-        changes: &[
-            "Neuer Name: \"Abk-WingetApp\" in der Titelleiste und oben im Fenster.",
-            "Fester Verbindungscode pro PC: Der Code wird beim ersten Start einmal erzeugt und \
-             verschlüsselt gespeichert (Windows-DPAPI) - er bleibt nach jedem Neustart gleich. \
-             Nur \"🎲 Neu erzeugen\" ändert ihn.",
-            "Direkt wieder verbinden: Der Haupt-PC merkt sich nach der ersten erfolgreichen \
-             Verbindung den Code jedes PCs (ebenfalls verschlüsselt). In \"Bereits verbunden\" \
-             und in der Netzwerk-Liste reicht dann ein Klick auf \"🔑 Direkt verbinden\" - ohne \
-             Code-Eingabe. Stimmt ein gespeicherter Code nicht mehr (Ziel-PC hat \"Neu erzeugen\" \
-             gedrückt), wird er verworfen und die App sagt, dass der neue Code einmal einzugeben ist.",
-            "Updates ohne Mausklick am Ziel-PC: Neuer Punkt \"🛡 Mit Adminrechten automatisch \
-             starten\" (Burgermenü bzw. Hinweis oben im Fenster). Er trägt die App einmalig in die \
-             Windows-Aufgabenplanung ein (eine UAC-Bestätigung). Danach startet sie bei jeder \
-             Anmeldung mit Administratorrechten, und Updates wie Visual C++ oder .NET laufen ohne \
-             Windows-Abfrage durch. Zusätzlich fragt winget selbst nie mehr nach \
-             (--disable-interactivity).",
-            "Kästchen über der Update-Liste (Remote und lokal): ein Klick hakt alle Updates an, \
-             ein weiterer Klick alle wieder ab; bei teilweiser Auswahl zeigt es einen Strich.",
-        ],
-    },
-    AppVersion {
-        version: "0.5.3",
-        date: "2026-10-25",
-        changes: &[
-            "Verbindungscode statt Passwort-Einrichtung: Jede WingetApp erzeugt beim Start \
-             automatisch einen zufälligen Code (SHA-256, z. B. 3FA9-27BC-91D4-E0A1) und zeigt \
-             ihn oben in der Mitte an - mit Knöpfen zum Kopieren und Neu-Erzeugen. Auf dem \
-             Haupt-PC reicht es, den Code einzugeben (Groß-/Kleinschreibung und Bindestriche \
-             sind egal). setx und Umgebungsvariable sind nicht mehr nötig; \
-             WINGET_AGENT_PASSWORD bleibt als optionales festes Passwort. Das Test-Passwort \
-             wurde entfernt.",
-            "Neue Liste \"Bereits verbunden\" im Remote-Fenster: Gerätename, IPv4- und \
-             MAC-Adresse, wann zuletzt verbunden und ob der PC gerade im Netzwerk gefunden wird - \
-             mit Verbinden- und Entfernen-Knopf. Die Liste bleibt nach einem Neustart erhalten \
-             (Codes werden nicht gespeichert).",
-            "Fehler behoben: Die Hilfe nannte die falsche Umgebungsvariable WINGETAPP_PASSWORD.",
-        ],
-    },
-    AppVersion {
-        version: "0.5.2",
-        date: "2026-10-20",
-        changes: &[
-            "Fehler behoben: Updates wie \"Microsoft Visual C++ v14 Redistributable\" \
-             (Microsoft.VCRedist.2015+.x64/x86) und \"Microsoft Windows Desktop Runtime\" \
-             (Microsoft.DotNet.DesktopRuntime.10) schlugen fehl bzw. wurden mit \"Ungültige \
-             Paket-ID\" abgelehnt. Ursache: Bei langen Namen/Ids steht in der winget-Tabelle \
-             nur EIN Leerzeichen zwischen den Spalten, dadurch wurden Name+Id bzw. Id+Version \
-             zusammengeklebt. Die Tabellen werden jetzt exakt an den Spaltenpositionen der \
-             Kopfzeile geschnitten (auch mit chinesischen/japanischen Namen, ARP-Einträgen und \
-             mehreren Tabellen in einer Ausgabe).",
-            "Remote: Eine unbrauchbare Paket-Id kippt nicht mehr den ganzen Update-Auftrag - \
-             betroffene Einträge werden übersprungen und gemeldet, der Rest wird installiert.",
-            "Remote: Installieren und Deinstallieren melden jetzt immer ein Ergebnis (vorher \
-             passierte bei einzelnen Apps sichtbar nichts).",
-            "Fehlercodes im Klartext: Jedes fehlgeschlagene Update/Installieren/Deinstallieren \
-             zeigt den Code (z. B. 0x8A150014) mit Erklärung, auch in der Zusammenfassung \
-             \"Nicht aktualisiert\". Neustart-Codes (3010, 0x8A150109) zählen als Erfolg.",
-            "Hinweis bei fehlenden Administratorrechten auf dem Ziel-PC: Ohne sie brauchen \
-             systemweite Updates (Visual C++, .NET) dort eine UAC-Bestätigung. Der Haupt-PC \
-             zeigt die Warnung beim Verbinden an.",
-        ],
-    },
-    AppVersion {
-        version: "0.5.1",
-        date: "2026-10-20",
-        changes: &[
-            "Fernzugriff nur mit eigenem Passwort: Im Release-Build startet der Agent \
-             nur, wenn die Umgebungsvariable WINGETAPP_PASSWORD gesetzt ist. Das \
-             Test-Passwort gibt es nur noch im Debug-Build und wird dort in der \
-             Statusleiste deutlich markiert.",
-            "Text-Export/-Import arbeitet mit winget-Ids statt Namen. Import \
-             installiert exakt (-e), überspringt Kommentarzeilen mit # und meldet, \
-             welche Pakete nicht installiert werden konnten.",
-            "Tabellen von winget werden sprachunabhängig gelesen (die Kopfzeile wird \
-             an der Trennlinie erkannt, nicht mehr am Wort \"Name\"/\"Id\").",
-            "Aufgeräumt: gemeinsame Hilfsfunktion für stdout+stderr und ein einziger \
-             Status (Busy) statt vieler einzelner Flags. Dabei behoben: Nach einem \
-             JSON-Import blieb die Import-Anzeige hängen.",
-            "Sprache: Hilfe, alle Fenster, Statusleiste, Fernzugriffs-Meldungen und \
-             Terminal-Meldungen gibt es jetzt auch auf Englisch (Burgermenü -> \
-             Darstellung). Der Versionsverlauf bleibt deutsch.",
-        ],
-    },
-    AppVersion {
-        version: "0.5.0",
-        date: "2026-10-19",
-        changes: &[
-            "Netzwerk-Suche zurück: Beim Start sucht die App automatisch alle PCs im \
-             eigenen Netzwerk, auf denen die WingetApp läuft, und zeigt Gerätename, \
-             IPv4- und MAC-Adresse sowie Version an - Verbinden mit einem Klick.",
-            "Kein separater Agent mehr nötig: Jede geöffnete WingetApp ist gleichzeitig \
-             Ziel und Steuerzentrale. Die Suche funktioniert ohne Passwort, Befehle \
-             nur nach Anmeldung.",
-            "Ferngesteuerte Befehle werden im Klartext angezeigt (z. B. \"Git.Git \
-             INSTALLIEREN\"). PCs, die gerade ferngesteuert werden, sind markiert.",
-            "App-Name und Version stehen in Titelleiste und Kopfzeile. Neues \
-             Protokoll (v3): ältere App-Versionen erscheinen als \"andere App-Version\".",
-        ],
-    },
-    AppVersion {
-        version: "0.4.0",
-        date: "2026-10-18",
-        changes: &[
-            "Fernzugriff startet automatisch mit der App - auf dem Ziel-PC muss nur noch \
-             die WingetApp geöffnet sein (kein --agent in der Konsole mehr nötig). \
-             Abschaltbar im Burgermenü.",
-            "Wird ein PC ferngesteuert, zeigt er ein Hinweis-Banner mit dem Namen des \
-             Haupt-PCs und sperrt alle Befehle, bis die Verbindung getrennt wird. \
-             Verbinden und Trennen erscheinen im Terminal.",
-            "Remote-Fenster komplett neu: größer, mit den Reitern \"Updates auswählen\", \
-             \"Paket installieren\" (Suche mit automatischen Vorschlägen vom Ziel-PC) und \
-             \"Paket deinstallieren\" (filterbare Liste).",
-            "Die Ausgabe im Remote-Fenster sagt jetzt genau, welche Programme aktualisiert, \
-             installiert oder entfernt wurden - mit verständlichen Fehlertexten.",
-            "Neues Design für die ganze App: Kopfleiste, einheitliche Buttons mit Symbolen, \
-             farbiges Terminal, Statusleiste mit Fernzugriffs-Anzeige.",
-            "Fehler behoben: Bei mehreren lokalen Updates galt der Befehl schon nach dem \
-             ersten Paket als fertig; Spinner-Zeichen von winget landeten im Terminal; \
-             winget-Aufrufe öffneten Konsolenfenster bzw. konnten auf einem neuen PC an \
-             der Quellen-Zustimmung hängen bleiben.",
-        ],
-    },
-    AppVersion {
-        version: "0.3.4",
-        date: "2026-10-14",
-        changes: &[
-            "App umbenannt in \"Abk-WingetApp\"; die Version steht jetzt im Fenstertitel und im Kopf.",
-            "Neuer Knopf \"PCs im Netzwerk suchen\" im Remote-Fenster: findet alle PCs im gleichen Netzwerk, auf denen die App läuft, und zeigt Gerätename, IPv4- und MAC-Adresse an - per Klick direkt verbinden.",
-            "Der Ziel-PC zeigt in der Agent-Konsole jetzt an, welcher Haupt-PC verbunden ist und welchen Befehl er gerade ausführt.",
-        ],
-    },
-    AppVersion {
-        version: "0.3.3",
-        date: "2026-10-12",
-        changes: &[
-            "Fehler behoben: Remote-Verbindungen brachen nach ca. 10 Sekunden mit \
-             \"os error 10060\" ab. Die Verbindung bleibt jetzt dauerhaft bestehen \
-             (Keep-Alive alle 20 Sekunden).",
-            "Neuer Button \"Updates auswählen\" im Remote-Fenster: zeigt die \
-             verfügbaren Updates des Ziel-PCs als Liste mit Häkchen an und \
-             installiert die ausgewählten direkt dort.",
-            "Der Agent gibt eine tote Verbindung nach 2 Minuten ohne Lebenszeichen \
-             frei, damit man sich danach sofort wieder verbinden kann.",
-        ],
-    },
-    AppVersion {
-        version: "0.3.2",
-        date: "2026-10-12",
-        changes: &[
-            "Remote-Verbindung im lokalen Netzwerk vereinfacht: Der Agent zeigt beim \
-             Start die IP-Adresse an, die man auf dem anderen PC eintragen muss.",
-            "Im Remote-Fenster reicht jetzt die IP-Adresse - der Port 47800 wird \
-             automatisch ergänzt. Das Feld startet leer statt mit 127.0.0.1; der \
-             Knopf \"Dieser PC\" setzt die lokale Adresse zum Testen.",
-            "Der Agent zeigt den PowerShell-Befehl zum Freigeben des Ports in der \
-             Windows-Firewall an.",
-        ],
-    },
-    AppVersion {
-        version: "0.3.1",
-        date: "2026-10-02",
-        changes: &[
-            "Neuer lila Button \"Remote\" unter den winget-Befehlen auf der Startseite, \
-             der das Remote-Fenster öffnet.",
-            "Verbindung zu anderen PCs im Netzwerk: Agent mit --agent starten, im \
-             Remote-Fenster die IP-Adresse eintragen. Zum Testen gilt das \
-             Test-Passwort, solange WINGETAPP_PASSWORD nicht gesetzt ist.",
-        ],
-    },
-    AppVersion {
-        version: "0.3.0",
-        date: "2026-10-01",
-        changes: &[
-            "Grundlage für die Fernsteuerung anderer PCs: JSON-Protokoll mit fester \
-             Befehls-Whitelist (keine freien Shell-Befehle).",
-            "Neuer Agent-Modus (winget-app --agent), der die Befehle auf dem Ziel-PC \
-             ausführt und die Ausgabe live zurückstreamt. Vorerst nur lokal erreichbar.",
-            "Neues Fenster \"Remote \" im Burgermenü zum Verbinden mit dem Agent.",
-        ],
-    },
-    AppVersion {
-        version: "0.2.0",
-        date: "2026-09-14",
-        changes: &[
-            "Paket suchen, installieren, deinstallieren und Details anzeigen haben jetzt \
-             jeweils ein eigenes Fenster mit Eingabefeld.",
-            "Paket installieren zeigt passende Vorschläge während der Eingabe und einen \
-             Fortschrittsbalken während der Installation.",
-            "Paket deinstallieren zeigt unter dem Eingabefeld eine filterbare Liste aller \
-             installierten Pakete zur direkten Auswahl.",
-            "\"Updates auswählen\" zeigt jetzt einen festen Hinweis \"Keine Updates \
-             verfügbar\", wenn nichts zu aktualisieren ist.",
-            "\"Alle Updates installieren\" zeigt weiterhin die vollständige Liste (alle \
-             vorausgewählt) und installiert erst nach einer einmaligen Bestätigung.",
-            "Quellen auflisten wurde ins Burgermenü verschoben, Einstellungen öffnen \
-             komplett entfernt.",
-            "Quellen aktualisieren zeigt jetzt ein eigenes Fenster mit Live-Ausgabe und \
-             Fortschrittsanzeige.",
-            "Paketliste exportieren/importieren öffnen ein eigenes Fenster zur Auswahl von \
-             Pfad und Dateiformat (natives winget-JSON oder einfache Textliste).",
-            "Burgermenü enthält jetzt Darstellungs-Einstellungen (Schriftgröße, \
-             Akzentfarbe, Sprache) für die gesamte GUI.",
-            "Terminal leeren fragt vor dem Löschen erst um Bestätigung.",
-            "Die Winget-Befehle rechts sind alphabetisch sortiert. Das Installieren-Fenster sucht Pakete jetzt über die eingerichteten winget-Quellen online und zeigt die Treffer alphabetisch mit Scrollbereich an.",
-        ],
-    },
-    AppVersion {
-        version: "0.1.0",
-        date: "2026-09-11",
-        changes: &[
-            "Verlaufs-/Timeline-Ansicht arbeitet jetzt mit einer im Code gepflegten \
-             Versionsliste statt mit dem lokalen Git-Verlauf.",
-        ],
-    },
-];
+/// Versionsverlauf (Timeline): `CHANGELOG.md` wird beim Build eingebettet, neue
+/// Releases von GitHub kommen beim Start dazu (siehe history.rs).
+/// Pfad ist relativ zu src/main.rs - CHANGELOG.md liegt neben Cargo.toml.
+const CHANGELOG: &str = include_str!("CHANGELOG.md");
 
 struct WingetApp {
     dark_mode: bool,
@@ -922,6 +675,18 @@ struct WingetApp {
     autostart_busy: bool,
     autostart_tx: Sender<AutostartEvent>,
     autostart_rx: Receiver<AutostartEvent>,
+
+    // --- Update-Hinweis (neue Version auf GitHub) ---
+    /// `Some` = es gibt eine neuere Version. Das Fenster erscheint nur dann.
+    update_info: Option<updater::UpdateInfo>,
+    show_update: bool,
+    update_rx: Receiver<updater::UpdateInfo>,
+    update_tx: Sender<updater::UpdateInfo>,
+
+    // --- Versionsverlauf (Timeline): eingebettetes Changelog + Releases von GitHub ---
+    history: Vec<HistoryEntry>,
+    history_rx: Receiver<Vec<updater::ReleaseEntry>>,
+    history_tx: Sender<Vec<updater::ReleaseEntry>>,
 }
 
 impl Default for WingetApp {
@@ -929,6 +694,8 @@ impl Default for WingetApp {
         let (tx, rx) = std::sync::mpsc::channel();
         let (agent_tx, agent_rx) = std::sync::mpsc::channel();
         let (autostart_tx, autostart_rx) = std::sync::mpsc::channel();
+        let (update_tx, update_rx) = std::sync::mpsc::channel();
+        let (history_tx, history_rx) = std::sync::mpsc::channel();
 
         {
             let version_tx = tx.clone();
@@ -1030,6 +797,14 @@ impl Default for WingetApp {
             autostart_busy: false,
             autostart_tx,
             autostart_rx,
+
+            update_info: None,
+            show_update: false,
+            update_rx,
+            update_tx,
+            history: history::parse_changelog(CHANGELOG),
+            history_rx,
+            history_tx,
         };
         app.set_theme(false);
         app
@@ -1046,7 +821,98 @@ impl WingetApp {
         std::thread::spawn(move || {
             let _ = tx.send(AutostartEvent::Status(autostart_task_exists()));
         });
+        // Einmal pro Tag im Hintergrund nach einer neuen Version suchen.
+        let tx = app.update_tx.clone();
+        let htx = app.history_tx.clone();
+        let ctx = cc.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let releases = updater::load_releases();
+            if releases.is_empty() {
+                return;
+            }
+            if let Some(info) = updater::newest_if_newer(&releases, APP_VERSION) {
+                let _ = tx.send(info);
+            }
+            // Alle veröffentlichten Releases landen zusätzlich im Zeitstrahl.
+            let _ = htx.send(releases);
+            ctx.request_repaint();
+        });
         app
+    }
+
+    fn poll_update(&mut self) {
+        while let Ok(releases) = self.history_rx.try_recv() {
+            self.history = history::merge(history::parse_changelog(CHANGELOG), &releases);
+            self.selected_timeline_index = None; // Indizes haben sich verschoben
+        }
+        while let Ok(info) = self.update_rx.try_recv() {
+            self.update_info = Some(info);
+            self.show_update = true;
+        }
+    }
+
+    /// Fenster "Neue Version verfügbar" - erscheint nur, wenn es eine gibt.
+    fn show_update_window(&mut self, ctx: &egui::Context) {
+        let Some(info) = self.update_info.clone() else { return };
+        let lang = self.language;
+        let mut open = true;
+        let mut download = false;
+        let mut later = false;
+        egui::Window::new(pick(lang, "🎉 Neue Version verfügbar", "🎉 New version available"))
+            .open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(pick(
+                        lang,
+                        format!("{APP_NAME} {} ist erschienen.", info.version),
+                        format!("{APP_NAME} {} is available.", info.version),
+                    ))
+                    .size(17.0)
+                    .strong(),
+                );
+                ui.label(pick(
+                    lang,
+                    format!("Du verwendest gerade Version {APP_VERSION}."),
+                    format!("You are currently using version {APP_VERSION}."),
+                ));
+                if !info.notes.trim().is_empty() {
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
+                        for line in history::parse_release_notes(&info.notes) {
+                            ui.label(format!("• {line}"));
+                        }
+                    });
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let btn = egui::Button::new(
+                        RichText::new(pick(lang, "⬇ Jetzt herunterladen", "⬇ Download now"))
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .fill(GREEN)
+                    .min_size(egui::vec2(0.0, 32.0));
+                    if ui.add(btn).clicked() {
+                        download = true;
+                    }
+                    if ui.hyperlink_to(pick(lang, "Release-Seite", "Release page"), &info.page_url).clicked() {
+                        later = true;
+                    }
+                    if ui.button(pick(lang, "Später", "Later")).clicked() {
+                        later = true;
+                    }
+                });
+            });
+        if download {
+            ctx.open_url(egui::OpenUrl::new_tab(&info.download_url));
+            self.show_update = false;
+        }
+        if later || !open {
+            self.show_update = false;
+        }
     }
 
     /// Startet den Agent im Hintergrund: Ab jetzt kann ein anderer PC diesen
@@ -2575,61 +2441,75 @@ impl WingetApp {
         egui::Window::new(pick(lang, "🕒 Verlauf (Timeline)", "🕒 History (Timeline)"))
             .open(&mut open)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .default_width(760.0)
-            .default_height(480.0)
+            .default_width(900.0)
+            .default_height(560.0)
             .show(ctx, |ui| {
-                if VERSION_HISTORY.is_empty() {
+                if self.history.is_empty() {
                     ui.label(pick(lang, "Es ist noch kein Versionsverlauf hinterlegt.", "No version history available yet."));
                     return;
                 }
 
-                ui.columns(2, |columns| {
-                    columns[0].label(egui::RichText::new(pick(lang, "Ältere Versionen", "Versions")).strong());
-                    columns[0].add_space(4.0);
-                    egui::ScrollArea::vertical()
-                        .id_source("timeline_list")
-                        .max_height(380.0)
-                        .show(&mut columns[0], |ui| {
-                            for (idx, entry) in VERSION_HISTORY.iter().enumerate() {
-                                let selected = self.selected_timeline_index == Some(idx);
-                                let label = format!("{}  ·  {}", entry.date, entry.version);
-                                if ui.selectable_label(selected, label).clicked() {
-                                    self.selected_timeline_index = Some(idx);
-                                }
-                                ui.add_space(8.0);
-                                ui.separator();
-                            }
-                        });
+                // Ohne Auswahl ist die neueste Version (Index 0) markiert.
+                let selected = self
+                    .selected_timeline_index
+                    .filter(|i| *i < self.history.len())
+                    .unwrap_or(0);
+                let mut clicked: Option<usize> = None;
 
-                    columns[1].label(egui::RichText::new(pick(lang, "Was wurde geändert?", "What changed?")).strong());
-                    columns[1].add_space(4.0);
-                    match self
-                        .selected_timeline_index
-                        .and_then(|idx| VERSION_HISTORY.get(idx))
-                    {
-                        None => {
-                            columns[1].label(
-                                pick(
-                                lang,
-                                "Wähle links eine Version aus, um zu sehen, was geändert oder neu hinzugekommen ist.",
-                                "Select a version on the left to see what changed or was added.",
-                            ),
-                            );
-                        }
-                        Some(entry) => {
-                            egui::ScrollArea::vertical()
-                                .id_source("timeline_changes")
-                                .max_height(380.0)
-                                .show(&mut columns[1], |ui| {
-                                    ui.set_min_width(ui.available_width());
-                                    for change in entry.changes {
-                                        ui.label(format!("• {change}"));
-                                        ui.add_space(4.0);
-                                    }
-                                });
+                ui.label(
+                    RichText::new(pick(
+                        lang,
+                        "Klicke auf eine Version, um zu sehen, was sich geändert hat.",
+                        "Click a version to see what changed.",
+                    ))
+                    .weak(),
+                );
+                ui.add_space(4.0);
+
+                egui::ScrollArea::horizontal()
+                    .id_source("timeline_graph")
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        clicked = draw_version_graph(ui, &self.history, selected, self.accent_color);
+                    });
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                let entry = &self.history[clicked.unwrap_or(selected)];
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("{} {}  ·  {}", pick(lang, "Version", "Version"), entry.version, entry.date))
+                            .size(18.0)
+                            .strong(),
+                    );
+                    if entry.online_only {
+                        ui.label(
+                            RichText::new(pick(lang, "🆕 neu auf GitHub - noch nicht installiert", "🆕 new on GitHub - not installed yet"))
+                                .color(GREEN)
+                                .strong(),
+                        );
+                        if !entry.download_url.is_empty() {
+                            ui.hyperlink_to(pick(lang, "⬇ Herunterladen", "⬇ Download"), &entry.download_url);
                         }
                     }
                 });
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .id_source("timeline_changes")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        for change in &entry.changes {
+                            ui.label(format!("• {change}"));
+                            ui.add_space(4.0);
+                        }
+                    });
+
+                if let Some(idx) = clicked {
+                    self.selected_timeline_index = Some(idx);
+                }
             });
 
         self.show_timeline = open;
@@ -3329,6 +3209,214 @@ impl WingetApp {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Versionsverlauf als Branch-Grafik (wie bei Git-Flow)
+// ---------------------------------------------------------------------------
+//
+// Alles wird aus der Versionsliste (CHANGELOG.md + GitHub-Releases) abgeleitet: Versionen mit Patch-Stelle 0
+// (0.5.0, 0.6.0 ...) sind Releases auf der "master"-Linie. Versionen mit
+// Patch-Stelle > 0 (0.5.1 ... 0.5.4) zweigen als "hotfix" von ihrem Release
+// ab. Neue Einträge erscheinen automatisch in der Grafik.
+
+#[derive(Clone, Copy, PartialEq)]
+enum TlLane {
+    Master,
+    Hotfix,
+}
+
+struct TlNode {
+    /// Index in der Versionsliste (0 = neueste Version).
+    idx: usize,
+    x: f32,
+    lane: TlLane,
+    /// Beim ersten Hotfix einer Gruppe: x-Position des Master-Releases,
+    /// von dem abgezweigt wird.
+    branch_from_x: Option<f32>,
+}
+
+/// "0.5.3" -> (0, 5, 3)
+fn parse_semver(text: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = text.split('.').map(|p| p.trim().parse::<u32>().ok());
+    Some((parts.next()??, parts.next()??, parts.next()??))
+}
+
+/// Berechnet die x-Positionen aller Knoten (älteste Version links) und die
+/// benötigte Gesamtbreite.
+fn timeline_layout(history: &[HistoryEntry]) -> (Vec<TlNode>, f32) {
+    const START_X: f32 = 130.0; // Platz für die Linien-Beschriftung links
+    const STEP: f32 = 110.0; // Abstand zwischen Master-Releases
+    const HOTFIX_OFFSET: f32 = 72.0; // erster Hotfix rechts neben seinem Release
+    const HOTFIX_STEP: f32 = 84.0;
+
+    let mut nodes = Vec::new();
+    let mut cursor = START_X;
+    // (major, minor, x, Anzahl bisheriger Hotfixes)
+    let mut base: Option<(u32, u32, f32, usize)> = None;
+
+    for idx in (0..history.len()).rev() {
+        let version = parse_semver(&history[idx].version);
+        let hotfix_base = match (version, base) {
+            (Some((maj, min, patch)), Some((bmaj, bmin, bx, count))) if patch > 0 && maj == bmaj && min == bmin => {
+                Some((bx, count))
+            }
+            _ => None,
+        };
+        match hotfix_base {
+            Some((bx, count)) => {
+                let x = bx + HOTFIX_OFFSET + count as f32 * HOTFIX_STEP;
+                nodes.push(TlNode {
+                    idx,
+                    x,
+                    lane: TlLane::Hotfix,
+                    branch_from_x: (count == 0).then_some(bx),
+                });
+                if let Some(b) = base.as_mut() {
+                    b.3 += 1;
+                }
+                // Der nächste Master-Release darf nicht unter den Hotfixes liegen.
+                cursor = cursor.max(x + 70.0);
+            }
+            None => {
+                nodes.push(TlNode {
+                    idx,
+                    x: cursor,
+                    lane: TlLane::Master,
+                    branch_from_x: None,
+                });
+                if let Some((maj, min, _)) = version {
+                    base = Some((maj, min, cursor, 0));
+                }
+                cursor += STEP;
+            }
+        }
+    }
+    (nodes, cursor + 30.0)
+}
+
+/// Zeichnet die Grafik und liefert den Index der angeklickten Version.
+fn draw_version_graph(ui: &mut egui::Ui, history: &[HistoryEntry], selected: usize, accent: Color32) -> Option<usize> {
+    const HEIGHT: f32 = 250.0;
+    const HOTFIX_Y: f32 = 84.0;
+    const MASTER_Y: f32 = 196.0;
+    const NODE_R: f32 = 12.0;
+
+    let purple = Color32::from_rgb(160, 120, 235);
+    let orange = Color32::from_rgb(255, 112, 82);
+    let edge = if ui.visuals().dark_mode {
+        Color32::from_rgb(222, 224, 230)
+    } else {
+        Color32::from_rgb(58, 58, 58)
+    };
+    let line = egui::Stroke::new(3.0_f32, edge);
+
+    let (nodes, content_w) = timeline_layout(history);
+    let width = content_w.max(ui.available_width());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, HEIGHT), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    let pos = |x: f32, y: f32| egui::pos2(rect.min.x + x, rect.min.y + y);
+    let lane_y = |lane: TlLane| if lane == TlLane::Master { MASTER_Y } else { HOTFIX_Y };
+    let lane_color = |lane: TlLane| if lane == TlLane::Master { purple } else { orange };
+
+    // --- Linien: Master durchgehend, Hotfix-Bahn gepunktet ---
+    painter.line_segment([pos(96.0, MASTER_Y), pos(width - 10.0, MASTER_Y)], line);
+    let mut dot_x = 100.0;
+    while dot_x < width - 10.0 {
+        painter.circle_filled(pos(dot_x, HOTFIX_Y), 1.6, Color32::GRAY);
+        dot_x += 9.0;
+    }
+
+    // --- Hotfix-Äste: Kurve vom Release nach oben, dann gerade durch die Hotfixes ---
+    let mut prev_hotfix: Option<egui::Pos2> = None;
+    for node in nodes.iter().filter(|n| n.lane == TlLane::Hotfix) {
+        let to = pos(node.x, HOTFIX_Y);
+        match (node.branch_from_x, prev_hotfix) {
+            (Some(bx), _) => {
+                let from = pos(bx, MASTER_Y);
+                let d = (to.x - from.x) * 0.55;
+                let (c1, c2) = (egui::pos2(from.x + d, from.y), egui::pos2(to.x - d, to.y));
+                let points: Vec<egui::Pos2> = (0..=28)
+                    .map(|i| {
+                        let t = i as f32 / 28.0;
+                        let u = 1.0 - t;
+                        egui::pos2(
+                            u * u * u * from.x + 3.0 * u * u * t * c1.x + 3.0 * u * t * t * c2.x + t * t * t * to.x,
+                            u * u * u * from.y + 3.0 * u * u * t * c1.y + 3.0 * u * t * t * c2.y + t * t * t * to.y,
+                        )
+                    })
+                    .collect();
+                painter.add(egui::Shape::line(points, line));
+            }
+            (None, Some(prev)) => {
+                painter.line_segment([prev, to], line);
+            }
+            _ => {}
+        }
+        prev_hotfix = Some(to);
+    }
+
+    // --- Lane-Beschriftung links ---
+    for (lane, text) in [(TlLane::Hotfix, "hotfix"), (TlLane::Master, "master")] {
+        let center = pos(52.0, lane_y(lane));
+        let r = egui::Rect::from_center_size(center, egui::vec2(88.0, 30.0));
+        painter.rect_filled(r.expand(2.5), 5.0, edge);
+        painter.rect_filled(r, 4.0, lane_color(lane));
+        painter.text(center, egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(15.0), Color32::BLACK);
+    }
+
+    // --- Knoten, Versions-Schilder und Pfeile ---
+    let mut clicked = None;
+    for node in &nodes {
+        let entry = &history[node.idx];
+        let y = lane_y(node.lane);
+        let color = lane_color(node.lane);
+        let center = pos(node.x, y);
+        let is_selected = node.idx == selected;
+
+        let hit = ui.interact(
+            egui::Rect::from_center_size(egui::pos2(center.x, center.y - 26.0), egui::vec2(72.0, 80.0)),
+            ui.id().with(("timeline_node", node.idx)),
+            egui::Sense::click(),
+        );
+        let hovered = hit.hovered();
+        if hit.clicked() {
+            clicked = Some(node.idx);
+        }
+        hit.on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(format!("{}  ·  {}", entry.version, entry.date));
+
+        // Schild über dem Knoten
+        let tag_w = 16.0 + entry.version.chars().count() as f32 * 8.0;
+        let tag_center = egui::pos2(center.x, center.y - 50.0);
+        let tag = egui::Rect::from_center_size(tag_center, egui::vec2(tag_w, 24.0));
+        let border = if is_selected { accent } else { edge };
+        painter.rect_filled(tag.expand(if is_selected { 3.5 } else { 2.5 }), 5.0, border);
+        painter.rect_filled(tag, 4.0, color);
+        painter.text(
+            tag_center,
+            egui::Align2::CENTER_CENTER,
+            &entry.version,
+            egui::FontId::proportional(14.0),
+            Color32::BLACK,
+        );
+
+        // Pfeil vom Schild zum Knoten
+        let top = egui::pos2(center.x, tag.max.y + 6.0);
+        let tip = egui::pos2(center.x, center.y - NODE_R - 5.0);
+        let arrow = egui::Stroke::new(2.5_f32, edge);
+        painter.line_segment([top, tip], arrow);
+        painter.line_segment([tip, egui::pos2(tip.x - 6.0, tip.y - 6.0)], arrow);
+        painter.line_segment([tip, egui::pos2(tip.x + 6.0, tip.y - 6.0)], arrow);
+
+        // Knoten
+        if is_selected {
+            painter.circle_stroke(center, NODE_R + 6.0, egui::Stroke::new(3.0_f32, accent));
+        }
+        let r = if hovered { NODE_R + 2.0 } else { NODE_R };
+        painter.circle(center, r, color, egui::Stroke::new(3.0_f32, edge));
+    }
+    clicked
+}
+
 /// Trennlinie unter dem Tabellenkopf (nur Bindestriche, mindestens drei).
 fn is_separator_line(line: &str) -> bool {
     line.len() >= 3 && line.chars().all(|c| c == '-')
@@ -3623,6 +3711,7 @@ impl eframe::App for WingetApp {
         self.poll_terminal_messages(ctx);
         self.poll_agent_events(ctx);
         self.poll_autostart(ctx);
+        self.poll_update();
         let lang = self.language;
 
         // Steuert gerade ein anderer PC diesen PC? Dann ist die Bedienung gesperrt.
@@ -4289,6 +4378,9 @@ impl eframe::App for WingetApp {
             }
             if self.show_confirm_clear {
                 self.show_confirm_clear_window(ctx);
+            }
+            if self.show_update {
+                self.show_update_window(ctx);
             }
         }
 
