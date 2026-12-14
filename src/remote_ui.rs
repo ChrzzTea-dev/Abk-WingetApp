@@ -1,4 +1,4 @@
-//! "Remote"-Fenster der WingetApp: verbindet sich mit einem Ziel-PC, auf dem
+//! Remote-Steuerung der WingetApp (seit 0.7 eine Seite im Hauptfenster): verbindet sich mit einem Ziel-PC, auf dem
 //! ebenfalls die WingetApp läuft (der Agent startet dort automatisch), und
 //! bedient dort winget über drei Reiter:
 //!
@@ -27,15 +27,17 @@
 //! Warnung mit "Zertifikat neu vertrauen". Zusätzlich muss der Ziel-PC selbst
 //! nachweisen, dass er den Code kennt (gegenseitige Anmeldung).
 //!
-//! Die Ausgabe unten fasst zusammen, was passiert ist (z. B. welche Programme
-//! aktualisiert wurden). Die rohe winget-Ausgabe lässt sich bei Bedarf
-//! einblenden.
+//! Was passiert (z. B. welche Programme aktualisiert wurden), erscheint
+//! zusammengefasst in der Aktivitätskonsole der App.
 
 use crate::agent::is_progress_line;
+use crate::i18n::Language;
 use crate::protocol::*;
+use crate::theme::{semibold, Palette};
 use crate::tls;
+use crate::ui::widgets::*;
 use crate::{parse_package_table, parse_upgrade_output, PackageItem, UpgradeItem};
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, RichText};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
@@ -94,11 +96,9 @@ fn scan_port() -> u16 {
 
 /// Rechnername dieses PCs (wird dem Ziel-PC beim Anmelden mitgeteilt).
 fn own_name() -> Option<String> {
-    ["COMPUTERNAME", "HOSTNAME"].iter().find_map(|key| {
-        std::env::var(key)
-            .ok()
-            .filter(|name| !name.trim().is_empty())
-    })
+    ["COMPUTERNAME", "HOSTNAME"]
+        .iter()
+        .find_map(|key| std::env::var(key).ok().filter(|name| !name.trim().is_empty()))
 }
 
 /// Fragt einen einzelnen PC ab: Läuft dort die App? Liefert Kennung + MAC.
@@ -153,13 +153,7 @@ fn probe_host(ip: Ipv4Addr, port: u16) -> Option<DiscoveredPc> {
             if !probe_old_version(addr) {
                 return None;
             }
-            (
-                "(ältere App-Version)".to_string(),
-                String::new(),
-                false,
-                false,
-                None,
-            )
+            ("(ältere App-Version)".to_string(), String::new(), false, false, None)
         }
     };
 
@@ -269,8 +263,6 @@ fn looks_like_mac(token: &str) -> bool {
         && !parts.iter().all(|p| *p == "00")
 }
 
-const MAX_LINES: usize = 5000;
-
 /// Platzhalter, wenn keine MAC-Adresse ermittelt werden konnte.
 const NO_MAC: &str = "–";
 /// So viele PCs merkt sich die Liste "Bereits verbunden" höchstens.
@@ -318,18 +310,14 @@ fn format_ago(secs: u64) -> String {
 /// Derselbe PC? Gleiche MAC-Adresse (falls bekannt) oder gleicher Name.
 /// Die IP allein taugt nicht, sie kann sich per DHCP ändern.
 fn is_same_pc(host_a: &str, mac_a: &str, host_b: &str, mac_b: &str) -> bool {
-    (mac_a != NO_MAC && mac_b != NO_MAC && mac_a.eq_ignore_ascii_case(mac_b))
-        || host_a.eq_ignore_ascii_case(host_b)
+    (mac_a != NO_MAC && mac_b != NO_MAC && mac_a.eq_ignore_ascii_case(mac_b)) || host_a.eq_ignore_ascii_case(host_b)
 }
 
 /// Trägt einen PC in die Liste ein oder aktualisiert ihn; der neueste steht oben.
 fn upsert_known(list: &mut Vec<KnownPc>, hostname: &str, ip: &str, mac: &str, now: u64) {
     let mac = mac.to_uppercase();
     let mac = mac.as_str();
-    if let Some(k) = list
-        .iter_mut()
-        .find(|k| is_same_pc(&k.hostname, &k.mac, hostname, mac))
-    {
+    if let Some(k) = list.iter_mut().find(|k| is_same_pc(&k.hostname, &k.mac, hostname, mac)) {
         k.hostname = hostname.to_string();
         k.ip = ip.to_string();
         if mac != NO_MAC {
@@ -415,8 +403,7 @@ fn save_known(path: &Path, list: &[KnownPc]) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let text = serde_json::to_string_pretty(list)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let text = serde_json::to_string_pretty(list).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     std::fs::write(path, text)
 }
 
@@ -428,11 +415,6 @@ const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
 /// Vorschläge vom Ziel-PC geholt werden.
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(650);
 const MIN_SEARCH_LEN: usize = 2;
-
-const GREEN: Color32 = Color32::from_rgb(46, 160, 90);
-const RED: Color32 = Color32::from_rgb(205, 65, 65);
-const AMBER: Color32 = Color32::from_rgb(220, 150, 30);
-const TERM_BG: Color32 = Color32::from_rgb(24, 26, 31);
 
 /// Ereignisse aus den Hintergrund-Threads. `conn` ist die ID der Verbindung,
 /// damit verspätete Ereignisse einer alten Verbindung ignoriert werden.
@@ -473,10 +455,7 @@ enum UiEvent {
 enum ConnState {
     Disconnected,
     Connecting,
-    Connected {
-        hostname: String,
-        agent_version: String,
-    },
+    Connected { hostname: String, agent_version: String },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -529,29 +508,14 @@ enum LogKind {
 }
 
 impl LogKind {
-    fn color(self) -> Color32 {
-        match self {
-            LogKind::Info => Color32::from_rgb(214, 218, 224),
-            LogKind::Success => Color32::from_rgb(110, 210, 140),
-            LogKind::Error => Color32::from_rgb(240, 110, 110),
-            LogKind::Warning => Color32::from_rgb(240, 190, 90),
-            LogKind::Command => Color32::from_rgb(120, 170, 255),
-            LogKind::Raw => Color32::from_rgb(140, 146, 156),
-        }
-    }
-
     fn is_detail(self) -> bool {
         matches!(self, LogKind::Command | LogKind::Raw)
     }
 }
 
-struct LogLine {
-    kind: LogKind,
-    text: String,
-}
-
 pub struct RemotePanel {
-    /// Fenster sichtbar? (wird vom Remote-Button gesetzt)
+    /// Wunsch, die Seite "Andere PCs steuern" zu zeigen (z. B. Schnellaktion
+    /// "Remote öffnen"). Die App wechselt dann dorthin und setzt es zurück.
     pub open: bool,
     address: String,
     /// Eingetippter Verbindungscode. Wird nur für die erste Verbindung mit
@@ -576,8 +540,8 @@ pub struct RemotePanel {
     tab: Tab,
 
     // --- Ausgabe ---
-    lines: Vec<LogLine>,
-    show_details: bool,
+    /// Neue Meldungen für die Aktivitätskonsole der App (siehe [`take_log`]).
+    outbox: Vec<String>,
 
     // --- Updates ---
     upgrade_items: Vec<UpgradeItem>,
@@ -633,8 +597,7 @@ impl Default for RemotePanel {
             last_sent: Instant::now(),
             tab: Tab::Updates,
 
-            lines: Vec::new(),
-            show_details: false,
+            outbox: Vec::new(),
 
             upgrade_items: Vec::new(),
             upgrades_loaded: false,
@@ -691,7 +654,9 @@ enum HandshakeError {
     Failed(String),
     /// Der Ziel-PC zeigt ein anderes Zertifikat als beim letzten Mal. Es
     /// wurde NICHTS gesendet (auch kein Anmelde-Nachweis).
-    CertChanged { fingerprint: String },
+    CertChanged {
+        fingerprint: String,
+    },
 }
 
 impl From<String> for HandshakeError {
@@ -770,10 +735,9 @@ fn handshake(addr: &str, password: &str, pinned: Option<&str>) -> Result<Session
         }
         Ok(_) => return Err("Unerwartete Antwort vom Ziel-PC.".to_string().into()),
         Err(e) => {
-            return Err(format!(
-                "Anmeldung fehlgeschlagen: {e}. Läuft auf dem Ziel-PC dieselbe Abk-WingetApp-Version?"
+            return Err(
+                format!("Anmeldung fehlgeschlagen: {e}. Läuft auf dem Ziel-PC dieselbe Abk-WingetApp-Version?").into(),
             )
-            .into())
         }
     };
 
@@ -815,9 +779,7 @@ fn handshake(addr: &str, password: &str, pinned: Option<&str>) -> Result<Session
                 fingerprint,
             })
         }
-        Ok(Some(AgentMessage::AuthFailed { message })) if message.contains("gesperrt") => {
-            Err(message.into())
-        }
+        Ok(Some(AgentMessage::AuthFailed { message })) if message.contains("gesperrt") => Err(message.into()),
         Ok(Some(AgentMessage::AuthFailed { .. })) => Err(WRONG_CODE_ERROR.to_string().into()),
         Ok(Some(AgentMessage::Error { message })) => Err(message.into()),
         Ok(_) => Err("Unerwartete Antwort vom Ziel-PC.".to_string().into()),
@@ -901,66 +863,6 @@ fn sort_suggestions(items: &mut [PackageItem], query: &str) {
     });
 }
 
-/// Ein großes, deutlich umrandetes Eingabefeld (gut sichtbar in hell und dunkel).
-fn big_input(ui: &mut egui::Ui, text: &mut String, icon: &str, hint: &str, accent: Color32) -> egui::Response {
-    egui::Frame::none()
-        .fill(ui.visuals().extreme_bg_color)
-        .stroke(egui::Stroke::new(2.0_f32, accent))
-        .rounding(8.0)
-        .inner_margin(egui::Margin::symmetric(10.0, 4.0))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(icon).size(20.0).color(accent));
-                ui.add(
-                    egui::TextEdit::singleline(text)
-                        .hint_text(hint)
-                        .font(egui::FontId::proportional(19.0))
-                        .frame(false)
-                        .margin(egui::vec2(4.0, 6.0))
-                        .desired_width(f32::INFINITY),
-                )
-            })
-            .inner
-        })
-        .inner
-}
-
-/// Gefüllter Kreis als Statuspunkt (das Zeichen "●" fehlt in der Schrift).
-pub fn status_dot(ui: &mut egui::Ui, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-    ui.painter().circle_filled(rect.center(), 4.5, color);
-}
-
-/// Farbige "Pille" mit Statuspunkt.
-fn pill(ui: &mut egui::Ui, color: Color32, text: impl Into<String>) {
-    egui::Frame::none()
-        .fill(color.gamma_multiply(0.18))
-        .stroke(egui::Stroke::new(1.0_f32, color))
-        .rounding(12.0)
-        .inner_margin(egui::Margin::symmetric(10.0, 3.0))
-        .show(ui, |ui| {
-            // Immer links->rechts, auch wenn die Pille rechtsbündig sitzt.
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                status_dot(ui, color);
-                ui.label(RichText::new(text.into()).color(color).strong());
-            });
-        });
-}
-
-fn primary_button(text: impl Into<String>, fill: Color32) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.into()).strong().size(15.0).color(Color32::WHITE))
-        .fill(fill)
-        .min_size(egui::vec2(0.0, 32.0))
-}
-
-fn placeholder(ui: &mut egui::Ui, text: &str) {
-    ui.add_space(30.0);
-    ui.vertical_centered(|ui| {
-        ui.label(RichText::new(text).size(16.0).weak());
-    });
-}
-
 impl RemotePanel {
     // ------------------------------------------------------------------
     // Zustand
@@ -992,14 +894,11 @@ impl RemotePanel {
         self.running.is_some()
     }
 
+    /// Meldung für die Aktivitätskonsole. Rohe winget-Ausgabe und die
+    /// "$ winget ..."-Zeilen des Ziel-PCs bleiben draußen (zu viel Text).
     fn log(&mut self, kind: LogKind, text: impl Into<String>) {
-        self.lines.push(LogLine {
-            kind,
-            text: text.into(),
-        });
-        if self.lines.len() > MAX_LINES {
-            let excess = self.lines.len() - MAX_LINES;
-            self.lines.drain(..excess);
+        if !kind.is_detail() {
+            self.outbox.push(text.into());
         }
     }
 
@@ -1023,14 +922,12 @@ impl RemotePanel {
 
     /// Gibt es für diesen PC einen Code (eingetippt oder gespeichert)?
     fn has_code(&self, known: Option<usize>) -> bool {
-        !self.password.trim().is_empty()
-            || known.is_some_and(|i| self.known.get(i).is_some_and(|k| k.code.is_some()))
+        !self.password.trim().is_empty() || known.is_some_and(|i| self.known.get(i).is_some_and(|k| k.code.is_some()))
     }
 
     /// Hat dieser PC einen gespeicherten Code (und ist nichts eingetippt)?
     fn uses_saved_code(&self, known: Option<usize>) -> bool {
-        self.password.trim().is_empty()
-            && known.is_some_and(|i| self.known.get(i).is_some_and(|k| k.code.is_some()))
+        self.password.trim().is_empty() && known.is_some_and(|i| self.known.get(i).is_some_and(|k| k.code.is_some()))
     }
 
     /// Verbindet mit `self.address`. Ein eingetippter Code hat Vorrang (z. B.
@@ -1336,12 +1233,7 @@ impl RemotePanel {
     }
 
     fn install_selected_upgrades(&mut self) {
-        let items: Vec<UpgradeItem> = self
-            .upgrade_items
-            .iter()
-            .filter(|i| i.selected)
-            .cloned()
-            .collect();
+        let items: Vec<UpgradeItem> = self.upgrade_items.iter().filter(|i| i.selected).cloned().collect();
         if items.is_empty() {
             return;
         }
@@ -1352,7 +1244,10 @@ impl RemotePanel {
         for item in &skipped {
             self.log(
                 LogKind::Warning,
-                format!("⚠ {} übersprungen: Paket-Id {:?} ist nicht verwendbar.", item.name, item.id),
+                format!(
+                    "⚠ {} übersprungen: Paket-Id {:?} ist nicht verwendbar.",
+                    item.name, item.id
+                ),
             );
         }
         if items.is_empty() {
@@ -1375,7 +1270,10 @@ impl RemotePanel {
 
     fn search(&mut self, query: String) {
         self.searched_for = query.clone();
-        self.start_job(RemoteCommand::Search { query: query.clone() }, JobKind::Search { query });
+        self.start_job(
+            RemoteCommand::Search { query: query.clone() },
+            JobKind::Search { query },
+        );
     }
 
     fn install(&mut self, item: PackageItem) {
@@ -1383,7 +1281,10 @@ impl RemotePanel {
             LogKind::Info,
             format!("⬇ Installiere {} auf {} ...", item.name, self.hostname()),
         );
-        self.start_job(RemoteCommand::Install { id: item.id.clone() }, JobKind::Install { item });
+        self.start_job(
+            RemoteCommand::Install { id: item.id.clone() },
+            JobKind::Install { item },
+        );
     }
 
     fn load_installed(&mut self) {
@@ -1400,7 +1301,10 @@ impl RemotePanel {
             LogKind::Info,
             format!("🗑 Deinstalliere {} auf {} ...", item.name, self.hostname()),
         );
-        self.start_job(RemoteCommand::Uninstall { id: item.id.clone() }, JobKind::Uninstall { item });
+        self.start_job(
+            RemoteCommand::Uninstall { id: item.id.clone() },
+            JobKind::Uninstall { item },
+        );
     }
 
     /// Automatische Abläufe: Listen beim ersten Öffnen eines Reiters laden,
@@ -1491,7 +1395,7 @@ impl RemotePanel {
                                 "⚠ Auf {hostname} läuft die App OHNE Administratorrechte. Updates wie \
                                  Visual C++ oder .NET brauchen dann dort einen Mausklick (Windows-\
                                  Abfrage) - sonst schlagen sie fehl. Abhilfe, einmalig an {hostname}: \
-                                 Burgermenü ☰ -> \"🛡 Mit Adminrechten automatisch starten\". Danach \
+                                 Einstellungen -> \"Mit Adminrechten automatisch starten\". Danach \
                                  laufen Updates dort ohne jeden Klick."
                             ),
                         );
@@ -1515,10 +1419,7 @@ impl RemotePanel {
                         match attempt.and_then(|a| a.saved_for) {
                             Some(host) if error == WRONG_CODE_ERROR => {
                                 // Auf dem Ziel-PC wurde ein neuer Code erzeugt.
-                                if let Some(k) = self
-                                    .known
-                                    .iter_mut()
-                                    .find(|k| k.hostname.eq_ignore_ascii_case(&host))
+                                if let Some(k) = self.known.iter_mut().find(|k| k.hostname.eq_ignore_ascii_case(&host))
                                 {
                                     k.code = None;
                                 }
@@ -1636,10 +1537,7 @@ impl RemotePanel {
                                     ok.push(item.name.clone());
                                 }
                                 Outcome::OkNeedsRestart => {
-                                    self.log(
-                                        LogKind::Success,
-                                        format!("✔ {} aktualisiert - {why}", item.name),
-                                    );
+                                    self.log(LogKind::Success, format!("✔ {} aktualisiert - {why}", item.name));
                                     ok.push(format!("{} (Neustart nötig)", item.name));
                                 }
                                 Outcome::Failed => {
@@ -1674,10 +1572,7 @@ impl RemotePanel {
                                 format!("✖ {} konnte nicht deinstalliert werden - {why}", item.name),
                             );
                         } else {
-                            self.log(
-                                LogKind::Success,
-                                format!("✔ {} wurde von {host} entfernt.", item.name),
-                            );
+                            self.log(LogKind::Success, format!("✔ {} wurde von {host} entfernt.", item.name));
                             let id = item.id.clone();
                             self.installed.retain(|i| i.id != id);
                         }
@@ -1708,7 +1603,10 @@ impl RemotePanel {
             JobKind::ListUpgrades => {
                 self.upgrade_items = parse_upgrade_output(&raw);
                 match self.upgrade_items.len() {
-                    0 => self.log(LogKind::Success, format!("✔ {host} ist aktuell - keine Updates verfügbar.")),
+                    0 => self.log(
+                        LogKind::Success,
+                        format!("✔ {host} ist aktuell - keine Updates verfügbar."),
+                    ),
                     n => self.log(LogKind::Info, format!("{n} Update(s) auf {host} verfügbar.")),
                 }
             }
@@ -1751,103 +1649,6 @@ impl RemotePanel {
         }
     }
 
-    // ------------------------------------------------------------------
-    // Oberfläche
-    // ------------------------------------------------------------------
-
-    /// Pro Frame aufrufen (auch bei geschlossenem Fenster, damit
-    /// Verbindungsereignisse nicht liegen bleiben).
-    /// `visible = false`: nur Ereignisse verarbeiten, Fenster nicht zeigen
-    /// (z. B. solange dieser PC selbst ferngesteuert wird).
-    pub fn show(&mut self, ctx: &egui::Context, accent: Color32, visible: bool) {
-        self.poll();
-        self.poll_scan();
-        self.auto_actions();
-        self.auto_scan(self.open && visible);
-
-        if self.scanning {
-            ctx.request_repaint_after(Duration::from_millis(120));
-        }
-        if !matches!(self.state, ConnState::Disconnected) {
-            ctx.request_repaint_after(Duration::from_millis(100));
-        } else if self.open && visible {
-            // Damit die automatische Neu-Suche auch ohne Mausbewegung anläuft.
-            ctx.request_repaint_after(Duration::from_secs(2));
-        }
-        if !self.open || !visible {
-            return;
-        }
-
-        let screen = ctx.screen_rect();
-        let mut open = self.open;
-        egui::Window::new(RichText::new("📡 Remote-Steuerung").strong().size(17.0))
-            .id(egui::Id::new("remote_window"))
-            .open(&mut open)
-            .default_size([
-                (screen.width() * 0.88).max(760.0),
-                (screen.height() * 0.86).max(540.0),
-            ])
-            .min_size([720.0, 500.0])
-            .default_pos(screen.center() - egui::vec2(screen.width() * 0.44, screen.height() * 0.43))
-            .resizable(true)
-            .collapsible(false)
-            .show(ctx, |ui| self.ui(ui, accent));
-        self.open = open;
-
-        self.confirm_uninstall_window(ctx);
-    }
-
-    fn ui(&mut self, ui: &mut egui::Ui, accent: Color32) {
-        self.connection_bar(ui, accent);
-        ui.add_space(8.0);
-
-        // Reiter
-        ui.horizontal(|ui| {
-            for (tab, label) in [
-                (Tab::Updates, "⬆  Updates auswählen"),
-                (Tab::Install, "⬇  Paket installieren"),
-                (Tab::Uninstall, "🗑  Paket deinstallieren"),
-            ] {
-                let selected = self.tab == tab;
-                let text = RichText::new(label).size(15.0).strong();
-                let btn = if selected {
-                    egui::Button::new(text.color(Color32::WHITE)).fill(accent)
-                } else {
-                    egui::Button::new(text)
-                };
-                if ui.add(btn.min_size(egui::vec2(190.0, 34.0))).clicked() {
-                    self.tab = tab;
-                }
-            }
-        });
-        ui.add_space(4.0);
-        ui.separator();
-
-        // Platz aufteilen: Reiter-Inhalt oben, Ausgabe unten.
-        let total = ui.available_height();
-        let output_h = (total * 0.34).clamp(130.0, 320.0);
-        let content_h = (total - output_h - 44.0).max(160.0);
-        ui.allocate_ui_with_layout(
-            egui::vec2(ui.available_width(), content_h),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                ui.set_min_height(content_h);
-                if !self.is_connected() {
-                    self.discovery_panel(ui, accent, content_h - 70.0);
-                    return;
-                }
-                let list_h = content_h - 110.0;
-                match self.tab {
-                    Tab::Updates => self.updates_tab(ui, list_h),
-                    Tab::Install => self.install_tab(ui, accent, list_h),
-                    Tab::Uninstall => self.uninstall_tab(ui, accent, list_h),
-                }
-            },
-        );
-        ui.separator();
-        self.output_panel(ui, output_h);
-    }
-
     /// Zeigt die Warnung "Zertifikat geändert" für einen bekannten PC.
     fn raise_cert_alert(&mut self, known: usize, new: String) {
         let Some(k) = self.known.get(known) else { return };
@@ -1871,14 +1672,7 @@ impl RemotePanel {
     }
 
     /// Merkt sich einen PC nach erfolgreicher Verbindung und speichert die Liste.
-    fn remember_pc(
-        &mut self,
-        hostname: &str,
-        ip: Option<IpAddr>,
-        mac: &str,
-        code: Option<&str>,
-        fingerprint: &str,
-    ) {
+    fn remember_pc(&mut self, hostname: &str, ip: Option<IpAddr>, mac: &str, code: Option<&str>, fingerprint: &str) {
         let ip = ip.map(|i| i.to_string()).unwrap_or_else(|| NO_MAC.to_string());
         upsert_known(&mut self.known, hostname, &ip, mac, now_secs());
         if let Some(i) = self.known_for(hostname, mac) {
@@ -1930,59 +1724,131 @@ impl RemotePanel {
         (!old.eq_ignore_ascii_case(new)).then(|| (i, new.to_string()))
     }
 
+    // ------------------------------------------------------------------
+    // Oberfläche (seit 0.7 eine Seite im Hauptfenster statt eigenem Fenster)
+    // ------------------------------------------------------------------
+
+    /// Pro Frame aufrufen (auch wenn die Seite nicht sichtbar ist), damit
+    /// Verbindungsereignisse, Netzwerk-Suche und Keep-Alive weiterlaufen.
+    /// `page_visible`: Die Seite "Andere PCs steuern" ist gerade offen.
+    pub fn tick(&mut self, ctx: &egui::Context, page_visible: bool) {
+        self.poll();
+        self.poll_scan();
+        self.auto_actions();
+        self.auto_scan(page_visible);
+
+        if self.scanning {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
+        if !matches!(self.state, ConnState::Disconnected) {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        } else if page_visible {
+            // Damit die automatische Neu-Suche auch ohne Mausbewegung anläuft.
+            ctx.request_repaint_after(Duration::from_secs(2));
+        }
+    }
+
+    /// Neue Meldungen für die Aktivitätskonsole der App (werden dabei geleert).
+    pub fn take_log(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.outbox)
+    }
+
+    /// Zeichnet die Seite "Andere PCs steuern".
+    pub fn page_ui(&mut self, ui: &mut egui::Ui, p: &Palette, lang: Language) {
+        let en = lang == Language::En;
+        self.cert_alert_card(ui, p, en);
+        self.connection_card(ui, p, en);
+        ui.add_space(16.0);
+
+        if self.is_connected() {
+            let tabs = [
+                (Tab::Updates, if en { "Updates" } else { "Updates" }),
+                (Tab::Install, if en { "Install" } else { "Installieren" }),
+                (Tab::Uninstall, if en { "Uninstall" } else { "Deinstallieren" }),
+            ];
+            segmented(ui, p, &mut self.tab, &tabs);
+            ui.add_space(14.0);
+            match self.tab {
+                Tab::Updates => self.updates_card(ui, p, en),
+                Tab::Install => self.install_card(ui, p, en),
+                Tab::Uninstall => self.uninstall_card(ui, p, en),
+            }
+        } else {
+            self.discovery_cards(ui, p, en);
+        }
+
+        self.confirm_uninstall_dialog(ui.ctx(), p, en);
+    }
+
     /// Warnung "Zertifikat geändert" mit der Möglichkeit, dem neuen
     /// Zertifikat bewusst zu vertrauen.
-    fn cert_alert_box(&mut self, ui: &mut egui::Ui) {
+    fn cert_alert_card(&mut self, ui: &mut egui::Ui, p: &Palette, en: bool) {
         let Some(alert) = &self.cert_alert else { return };
         let mut trust = false;
         let mut dismiss = false;
-        egui::Frame::none()
-            .fill(Color32::from_rgba_unmultiplied(205, 65, 65, 40))
-            .stroke(egui::Stroke::new(1.5_f32, RED))
-            .rounding(10.0)
-            .inner_margin(egui::Margin::same(12.0))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.label(
-                    RichText::new(format!("⚠  Zertifikat von {} hat sich geändert", alert.hostname))
-                        .strong()
-                        .size(16.0)
-                        .color(RED),
-                );
-                ui.label(
+        tinted_card(ui, p.tint(p.danger), |ui| {
+            ui.label(
+                RichText::new(if en {
+                    format!("The certificate of {} has changed", alert.hostname)
+                } else {
+                    format!("Zertifikat von {} hat sich geändert", alert.hostname)
+                })
+                .font(semibold(18.0))
+                .color(p.text),
+            );
+            ui.add_space(2.0);
+            muted(
+                ui,
+                p,
+                if en {
+                    "Normal if the app was reinstalled there or the Windows profile changed - otherwise \
+                     another device may be pretending to be this PC. Nothing was sent."
+                } else {
                     "Normal, wenn die App dort neu installiert oder das Windows-Profil gewechselt wurde - \
-                     sonst gibt sich womöglich ein anderes Gerät als dieser PC aus. Es wurde nichts gesendet.",
-                );
-                ui.horizontal(|ui| {
-                    ui.label("Bisher:");
-                    ui.label(RichText::new(tls::short_fingerprint(&alert.old)).monospace());
-                    ui.add_space(16.0);
-                    ui.label("Jetzt:");
-                    ui.label(RichText::new(tls::short_fingerprint(&alert.new)).monospace().strong());
-                });
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(primary_button("✔ Zertifikat neu vertrauen", AMBER))
-                        .on_hover_text(
-                            "Den neuen Fingerabdruck für diesen PC speichern. Nur tun, wenn \"Jetzt\" mit \
-                             der Anzeige auf dem Ziel-PC übereinstimmt (Hauptfenster, Bereich \
-                             \"Verbindungscode\", Zeile \"Zertifikat\").",
-                        )
-                        .clicked()
-                    {
-                        trust = true;
-                    }
-                    if ui.button("Abbrechen").clicked() {
-                        dismiss = true;
-                    }
+                     sonst gibt sich womöglich ein anderes Gerät als dieser PC aus. Es wurde nichts gesendet."
+                },
+            );
+            ui.add_space(8.0);
+            egui::Grid::new("cert_alert_fp")
+                .num_columns(2)
+                .spacing([16.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label(RichText::new(if en { "Before" } else { "Bisher" }).color(p.text_muted));
                     ui.label(
-                        RichText::new("Nur vertrauen, wenn \"Jetzt\" mit der Anzeige am Ziel-PC übereinstimmt.")
-                            .weak()
-                            .small(),
+                        RichText::new(tls::short_fingerprint(&alert.old))
+                            .monospace()
+                            .color(p.text),
                     );
+                    ui.end_row();
+                    ui.label(RichText::new(if en { "Now" } else { "Jetzt" }).color(p.text_muted));
+                    ui.label(
+                        RichText::new(tls::short_fingerprint(&alert.new))
+                            .monospace()
+                            .strong()
+                            .color(p.text),
+                    );
+                    ui.end_row();
                 });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(primary_button(p, if en { "Trust new certificate" } else { "Zertifikat neu vertrauen" }))
+                    .on_hover_text(if en {
+                        "Only if \"Now\" matches what the target PC shows (Remote page, \"This PC\", line \"Certificate\")."
+                    } else {
+                        "Nur, wenn \"Jetzt\" mit der Anzeige auf dem Ziel-PC übereinstimmt (Seite Remote, \
+                         \"Dieser PC\", Zeile \"Zertifikat\")."
+                    })
+                    .clicked()
+                {
+                    trust = true;
+                }
+                if ui.add(secondary_button(p, if en { "Cancel" } else { "Abbrechen" })).clicked() {
+                    dismiss = true;
+                }
             });
-        ui.add_space(8.0);
+        });
+        ui.add_space(16.0);
 
         if trust {
             if let Some(alert) = self.cert_alert.take() {
@@ -2004,269 +1870,470 @@ impl RemotePanel {
         }
     }
 
-    /// Liste der im Netzwerk gefundenen PCs mit "Verbinden"-Knopf, darunter
-    /// die Liste der PCs, mit denen schon einmal verbunden wurde.
-    fn discovery_panel(&mut self, ui: &mut egui::Ui, accent: Color32, list_h: f32) {
+    /// Kopf der Seite: Ziel-PC (IP) und Code eintragen, Verbinden/Trennen, Status.
+    fn connection_card(&mut self, ui: &mut egui::Ui, p: &Palette, en: bool) {
         let is_disconnected = matches!(self.state, ConnState::Disconnected);
-        let scanning = self.scanning;
-        let has_known = !self.known.is_empty();
-        // Platz für die Zertifikats-Warnung abziehen.
-        let list_h = if self.cert_alert.is_some() {
-            (list_h - 140.0).max(120.0)
-        } else {
-            list_h
-        };
-        // Platz aufteilen: oben gefundene PCs, unten der Verlauf.
-        let found_h = if has_known {
-            (list_h * 0.5).max(90.0)
-        } else {
-            list_h.max(80.0)
-        };
-        let known_h = (list_h - found_h - 40.0).max(70.0);
-        // Ziel eines Klicks auf "Verbinden" (IP-Adresse + Eintrag in "Bereits
-        // verbunden", falls vorhanden) bzw. "Entfernen" (Index).
-        let mut connect_target: Option<(String, Option<usize>)> = None;
-        let mut forget: Option<usize> = None;
-        // Klick auf "⚠ Zertifikat geändert" in der Liste: (Eintrag, neuer Fingerabdruck)
-        let mut show_alert: Option<(usize, String)> = None;
+        let is_connecting = matches!(self.state, ConnState::Connecting);
+        let mut do_connect = false;
+        let mut do_disconnect = false;
 
-        self.cert_alert_box(ui);
-
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("🖧  PCs im Netzwerk").strong().size(17.0));
+        card(ui, p, |ui| {
+            ui.horizontal(|ui| {
+                ui.set_min_height(30.0);
+                card_title(ui, p, if en { "Connection" } else { "Verbindung" });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    match &self.state {
+                        ConnState::Disconnected => {
+                            pill(ui, p.text_faint, if en { "Not connected" } else { "Nicht verbunden" });
+                        }
+                        ConnState::Connecting => {
+                            pill(ui, p.warning, if en { "Connecting …" } else { "Verbinde …" });
+                        }
+                        ConnState::Connected {
+                            hostname,
+                            agent_version,
+                        } => {
+                            let text = if en {
+                                format!("Connected to {hostname}")
+                            } else {
+                                format!("Verbunden mit {hostname}")
+                            };
+                            pill(ui, p.success, text).on_hover_text(format!("Abk-WingetApp {agent_version}"));
+                        }
+                    }
+                });
+            });
             ui.add_space(8.0);
-            if ui
-                .add_enabled(!scanning && is_disconnected, egui::Button::new("🔄 Neu suchen"))
-                .on_hover_text(
-                    "Durchsucht das eigene Netzwerk nach PCs, auf denen diese App läuft.",
-                )
-                .clicked()
-            {
-                self.start_scan(false);
-            }
-            if scanning {
-                ui.spinner();
-                ui.label(
-                    RichText::new(format!(
-                        "Suche läuft ... {}/{}",
-                        self.scan_progress.load(Ordering::SeqCst),
-                        SCAN_HOSTS
-                    ))
-                    .weak(),
-                );
-            }
-        });
-        ui.add_space(4.0);
 
-        if self.shown_pcs().is_empty() {
-            if scanning {
-                placeholder(ui, "Suche nach PCs mit der Abk-WingetApp im Netzwerk ...");
-            } else {
-                placeholder(
-                    ui,
-                    "Keine PCs gefunden. Die Abk-WingetApp muss auf dem Ziel-PC geöffnet sein \
-                     (Port 47800 in der Firewall frei). Alternativ oben die IP-Adresse eintragen.",
-                );
+            if let ConnState::Connected {
+                hostname,
+                agent_version,
+            } = &self.state
+            {
+                ui.horizontal(|ui| {
+                    muted(
+                        ui,
+                        p,
+                        if en {
+                            format!("{hostname} runs Abk-WingetApp {agent_version}. The connection is encrypted.")
+                        } else {
+                            format!(
+                                "Auf {hostname} läuft Abk-WingetApp {agent_version}. Die Verbindung ist verschlüsselt."
+                            )
+                        },
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(danger_button(p, if en { "Disconnect" } else { "Trennen" }))
+                            .clicked()
+                        {
+                            do_disconnect = true;
+                        }
+                    });
+                });
+                return;
             }
-        } else {
-            egui::ScrollArea::vertical()
-                .id_source("scan_results")
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-                .max_height(found_h)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    egui::Grid::new("scan_grid")
-                        .num_columns(5)
-                        .striped(true)
-                        .spacing([18.0, 8.0])
-                        .show(ui, |ui| {
-                            ui.label(RichText::new("Gerätename").strong());
-                            ui.label(RichText::new("IPv4-Adresse").strong());
-                            ui.label(RichText::new("MAC-Adresse").strong());
-                            ui.label(RichText::new("Version").strong());
-                            ui.label("");
-                            ui.end_row();
-                            for pc in self.shown_pcs() {
-                                ui.label(RichText::new(&pc.hostname).strong());
-                                ui.label(RichText::new(pc.ip.to_string()).monospace());
-                                ui.label(RichText::new(&pc.mac).monospace());
-                                ui.label(if pc.version.is_empty() {
-                                    "?".to_string()
+
+            let mut enter = false;
+            ui.add_enabled_ui(is_disconnected, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 16.0;
+                    let avail = ui.available_width();
+                    let addr_w = (avail * 0.25).clamp(160.0, 220.0);
+                    let code_w = (avail * 0.30).clamp(180.0, 240.0);
+                    ui.vertical(|ui| {
+                        faint(
+                            ui,
+                            p,
+                            if en {
+                                "Target PC (IP address)"
+                            } else {
+                                "Ziel-PC (IP-Adresse)"
+                            },
+                        );
+                        let r = ui.add(
+                            egui::TextEdit::singleline(&mut self.address)
+                                .hint_text(if en {
+                                    "e.g. 192.168.4.123"
                                 } else {
-                                    pc.version.clone()
-                                });
-                                if !pc.compatible {
-                                    ui.label(RichText::new("andere App-Version").weak().italics());
-                                } else if pc.busy {
-                                    ui.label(
-                                        RichText::new("wird ferngesteuert").color(AMBER).italics(),
-                                    );
-                                } else if let Some((i, new_fp)) = self.changed_cert(pc) {
-                                    if ui
-                                        .add(primary_button("⚠ Zertifikat geändert", RED))
-                                        .on_hover_text(
-                                            "Dieser PC zeigt ein anderes Zertifikat als bei der letzten \
-                                             Verbindung. Klicken für Details.",
-                                        )
-                                        .clicked()
-                                    {
-                                        show_alert = Some((i, new_fp));
-                                    }
-                                } else {
-                                    let known = self.known_for(&pc.hostname, &pc.mac);
-                                    let saved = self.uses_saved_code(known);
-                                    let (label, hint) = if saved {
-                                        (
-                                            "🔑 Direkt verbinden",
-                                            "Code ist gespeichert - verbindet ohne Eingabe.",
-                                        )
-                                    } else {
-                                        ("🔌 Verbinden", "Mit diesem PC verbinden (Code siehe oben).")
-                                    };
-                                    if ui
-                                        .add_enabled(
-                                            is_disconnected && self.has_code(known),
-                                            primary_button(label, accent),
-                                        )
-                                        .on_hover_text(hint)
-                                        .on_disabled_hover_text(
-                                            "Bitte oben einmalig den Verbindungscode des Ziel-PCs \
-                                             eintragen - danach merkt sich die App ihn.",
-                                        )
-                                        .clicked()
-                                    {
-                                        connect_target = Some((pc.ip.to_string(), known));
-                                    }
-                                }
-                                ui.end_row();
+                                    "z. B. 192.168.4.123"
+                                })
+                                .desired_width(addr_w)
+                                .margin(egui::Margin::symmetric(12.0, 9.0)),
+                        );
+                        enter |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    });
+                    ui.vertical(|ui| {
+                        faint(
+                            ui,
+                            p,
+                            if en {
+                                "Connection code (first time only)"
+                            } else {
+                                "Verbindungscode (nur beim 1. Mal)"
+                            },
+                        );
+                        ui.horizontal(|ui| {
+                            let r = ui.add(
+                                egui::TextEdit::singleline(&mut self.password)
+                                    .password(!self.show_password)
+                                    .hint_text("XXXX-XXXX-XXXX-XXXX-XXXX")
+                                    .desired_width(code_w)
+                                    .margin(egui::Margin::symmetric(12.0, 9.0)),
+                            );
+                            enter |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            let label = match (self.show_password, en) {
+                                (true, true) => "Hide",
+                                (true, false) => "Verbergen",
+                                (false, true) => "Show",
+                                (false, false) => "Anzeigen",
+                            };
+                            if link_button(ui, p, label).clicked() {
+                                self.show_password = !self.show_password;
                             }
                         });
+                    });
+                    ui.vertical(|ui| {
+                        faint(ui, p, " ");
+                        if is_connecting {
+                            loading(ui, p, if en { "Connecting …" } else { "Verbinde …" });
+                        } else {
+                            let known = self.known_by_ip(&self.address);
+                            let can = !self.address.trim().is_empty() && self.has_code(known);
+                            if ui
+                                .add_enabled(can, primary_button(p, if en { "Connect" } else { "Verbinden" }))
+                                .on_disabled_hover_text(if en {
+                                    "Enter the IP address and the code shown on the target PC."
+                                } else {
+                                    "IP-Adresse und den Code eintragen, der auf dem Ziel-PC angezeigt wird."
+                                })
+                                .clicked()
+                                || (enter && can)
+                            {
+                                do_connect = true;
+                            }
+                        }
+                    });
                 });
-        }
-
-        // ---- Bereits verbunden ----
-        if has_known {
-            ui.add_space(8.0);
-            ui.separator();
-            ui.label(RichText::new("🕘  Bereits verbunden").strong().size(17.0));
+            });
             ui.add_space(4.0);
-            // Welche der bekannten PCs sind gerade im Netzwerk zu sehen (und unter
-            // welcher IP - die kann sich seit dem letzten Mal geändert haben)?
+            faint(
+                ui,
+                p,
+                if en {
+                    "Easier: pick a PC from the list below. After the first connection the app remembers the code."
+                } else {
+                    "Einfacher: unten einen PC aus der Liste wählen. Nach der ersten Verbindung merkt sich die App den Code."
+                },
+            );
+        });
+
+        if do_connect {
+            let known = self.known_by_ip(&self.address);
+            self.connect_known(known);
+        }
+        if do_disconnect {
+            self.disconnect();
+        }
+    }
+
+    /// Gefundene PCs im Netzwerk und PCs, mit denen schon verbunden wurde.
+    fn discovery_cards(&mut self, ui: &mut egui::Ui, p: &Palette, en: bool) {
+        let is_disconnected = matches!(self.state, ConnState::Disconnected);
+        let scanning = self.scanning;
+        let mut rescan = false;
+        let mut connect_target: Option<(String, Option<usize>)> = None;
+        let mut forget: Option<usize> = None;
+        let mut show_alert: Option<(usize, String)> = None;
+
+        // ---------------- PCs im Netzwerk ----------------
+        card(ui, p, |ui| {
+            ui.horizontal(|ui| {
+                ui.set_min_height(30.0);
+                card_title(ui, p, if en { "PCs on the network" } else { "PCs im Netzwerk" });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(
+                            !scanning && is_disconnected,
+                            secondary_button(p, if en { "Search again" } else { "Neu suchen" }),
+                        )
+                        .on_hover_text(if en {
+                            "Searches your network for PCs running this app."
+                        } else {
+                            "Durchsucht das eigene Netzwerk nach PCs, auf denen diese App läuft."
+                        })
+                        .clicked()
+                    {
+                        rescan = true;
+                    }
+                    if scanning {
+                        let n = self.scan_progress.load(Ordering::SeqCst);
+                        loading(
+                            ui,
+                            p,
+                            &if en {
+                                format!("Searching … {n}/{SCAN_HOSTS}")
+                            } else {
+                                format!("Suche läuft … {n}/{SCAN_HOSTS}")
+                            },
+                        );
+                    }
+                });
+            });
+            ui.add_space(6.0);
+
+            if self.shown_pcs().is_empty() {
+                if scanning {
+                    empty_state(
+                        ui,
+                        p,
+                        if en { "Searching …" } else { "Suche läuft …" },
+                        if en {
+                            "Looking for PCs running Abk-WingetApp on your network."
+                        } else {
+                            "Es wird nach PCs mit der Abk-WingetApp im Netzwerk gesucht."
+                        },
+                    );
+                } else {
+                    empty_state(
+                        ui,
+                        p,
+                        if en { "No PCs found" } else { "Keine PCs gefunden" },
+                        if en {
+                            "Abk-WingetApp must be open on the target PC (port 47800 open in its firewall). \
+                             Alternatively enter the IP address above."
+                        } else {
+                            "Die Abk-WingetApp muss auf dem Ziel-PC geöffnet sein (Port 47800 in der Firewall \
+                             frei). Alternativ oben die IP-Adresse eintragen."
+                        },
+                    );
+                }
+                return;
+            }
+
+            // Bei schmalem Fenster fällt die MAC-Spalte weg (0 = ausgeblendet).
+            let narrow = ui.available_width() < 860.0;
+            let w = col_widths(
+                ui.available_width(),
+                &[1.0, 150.0, if narrow { 0.0 } else { 175.0 }, 70.0, 180.0],
+            );
+            header_row(
+                ui,
+                p,
+                &w,
+                &[
+                    if en { "Device name" } else { "Gerätename" },
+                    if en { "IPv4 address" } else { "IPv4-Adresse" },
+                    if en { "MAC address" } else { "MAC-Adresse" },
+                    "Version",
+                    "",
+                ],
+            );
+            for (row, pc) in self.shown_pcs().iter().enumerate() {
+                hline(ui, p);
+                ui.push_id(("scan", row), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = GAP;
+                        cell(ui, w[0], ROW_H, |ui| {
+                            ui.add(egui::Label::new(RichText::new(&pc.hostname).color(p.text).strong()).truncate());
+                        });
+                        cell(ui, w[1], ROW_H, |ui| {
+                            ui.add(egui::Label::new(RichText::new(pc.ip.to_string()).monospace().color(p.text_muted)).truncate());
+                        });
+                        cell(ui, w[2], ROW_H, |ui| {
+                            ui.add(egui::Label::new(RichText::new(&pc.mac).monospace().color(p.text_muted)).truncate());
+                        });
+                        cell(ui, w[3], ROW_H, |ui| {
+                            let v = if pc.version.is_empty() { "?" } else { pc.version.as_str() };
+                            ui.label(RichText::new(v).color(p.text_muted));
+                        });
+                        cell_right(ui, w[4], ROW_H, |ui| {
+                            if !pc.compatible {
+                                pill(ui, p.text_faint, if en { "other app version" } else { "andere App-Version" });
+                            } else if pc.busy {
+                                pill(ui, p.warning, if en { "being controlled" } else { "wird ferngesteuert" });
+                            } else if let Some((i, new_fp)) = self.changed_cert(pc) {
+                                if ui
+                                    .add(danger_button(p, if en { "Certificate changed" } else { "Zertifikat geändert" }))
+                                    .on_hover_text(if en {
+                                        "This PC shows a different certificate than last time. Click for details."
+                                    } else {
+                                        "Dieser PC zeigt ein anderes Zertifikat als bei der letzten Verbindung. Klicken für Details."
+                                    })
+                                    .clicked()
+                                {
+                                    show_alert = Some((i, new_fp));
+                                }
+                            } else {
+                                let known = self.known_for(&pc.hostname, &pc.mac);
+                                let saved = self.uses_saved_code(known);
+                                if ui
+                                    .add_enabled(
+                                        is_disconnected && self.has_code(known),
+                                        primary_button(p, if en { "Connect" } else { "Verbinden" }),
+                                    )
+                                    .on_hover_text(match (saved, en) {
+                                        (true, true) => "Code is saved - connects without entering it.",
+                                        (true, false) => "Code ist gespeichert - verbindet ohne Eingabe.",
+                                        (false, true) => "Connect to this PC (enter the code above).",
+                                        (false, false) => "Mit diesem PC verbinden (Code oben eintragen).",
+                                    })
+                                    .on_disabled_hover_text(if en {
+                                        "Enter the target PC's connection code above once - the app remembers it."
+                                    } else {
+                                        "Bitte oben einmalig den Verbindungscode des Ziel-PCs eintragen - danach merkt sich die App ihn."
+                                    })
+                                    .clicked()
+                                {
+                                    connect_target = Some((pc.ip.to_string(), known));
+                                }
+                            }
+                        });
+                    });
+                });
+            }
+        });
+
+        // ---------------- Bereits verbunden ----------------
+        if !self.known.is_empty() {
+            ui.add_space(16.0);
+            // Welche bekannten PCs sind gerade im Netzwerk (und unter welcher IP)?
             let online: Vec<Option<String>> = self
                 .known
                 .iter()
                 .map(|k| {
                     self.scan_results
                         .iter()
-                        .find(|p| p.compatible && is_same_pc(&k.hostname, &k.mac, &p.hostname, &p.mac))
-                        .map(|p| p.ip.to_string())
+                        .find(|pc| pc.compatible && is_same_pc(&k.hostname, &k.mac, &pc.hostname, &pc.mac))
+                        .map(|pc| pc.ip.to_string())
                 })
                 .collect();
             let now = now_secs();
-            egui::ScrollArea::vertical()
-                .id_source("known_pcs")
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-                .max_height(known_h)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    egui::Grid::new("known_grid")
-                        .num_columns(9)
-                        .striped(true)
-                        .spacing([18.0, 8.0])
-                        .show(ui, |ui| {
-                            ui.label(RichText::new("Status").strong());
-                            ui.label(RichText::new("Gerätename").strong());
-                            ui.label(RichText::new("IPv4-Adresse").strong());
-                            ui.label(RichText::new("MAC-Adresse").strong());
-                            ui.label(RichText::new("Zuletzt verbunden").strong());
-                            ui.label(RichText::new("Code").strong());
-                            ui.label(RichText::new("Zertifikat").strong());
-                            ui.label("");
-                            ui.label("");
-                            ui.end_row();
-                            for (i, k) in self.known.iter().enumerate() {
-                                let live_ip = online[i].clone();
-                                let shown_ip = live_ip.clone().unwrap_or_else(|| k.ip.clone());
-                                ui.horizontal(|ui| {
-                                    let (color, text) = if live_ip.is_some() {
-                                        (GREEN, "online")
-                                    } else {
-                                        (Color32::GRAY, "offline")
-                                    };
-                                    status_dot(ui, color);
-                                    ui.label(RichText::new(text).color(color));
-                                });
-                                ui.label(RichText::new(&k.hostname).strong());
-                                ui.label(RichText::new(&shown_ip).monospace());
-                                ui.label(RichText::new(&k.mac).monospace());
-                                ui.label(
-                                    RichText::new(format_ago(now.saturating_sub(k.last_connected)))
-                                        .weak(),
+            card(ui, p, |ui| {
+                ui.horizontal(|ui| {
+                    ui.set_min_height(30.0);
+                    card_title(
+                        ui,
+                        p,
+                        if en {
+                            "Previously connected"
+                        } else {
+                            "Bereits verbunden"
+                        },
+                    );
+                });
+                ui.add_space(6.0);
+                // Bei schmalem Fenster fällt "Zuletzt verbunden" weg (0 = ausgeblendet).
+                let narrow = ui.available_width() < 860.0;
+                let w = col_widths(
+                    ui.available_width(),
+                    &[1.0, 150.0, if narrow { 0.0 } else { 140.0 }, 175.0, 235.0],
+                );
+                header_row(
+                    ui,
+                    p,
+                    &w,
+                    &[
+                        if en { "Device" } else { "Gerät" },
+                        if en { "IPv4 address" } else { "IPv4-Adresse" },
+                        if en { "Last connected" } else { "Zuletzt verbunden" },
+                        if en { "Saved" } else { "Gespeichert" },
+                        "",
+                    ],
+                );
+                for (i, k) in self.known.iter().enumerate() {
+                    hline(ui, p);
+                    let live_ip = online[i].clone();
+                    let shown_ip = live_ip.clone().unwrap_or_else(|| k.ip.clone());
+                    ui.push_id(("known", i), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = GAP;
+                            cell(ui, w[0], ROW_H, |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                dot(ui, if live_ip.is_some() { p.success } else { p.text_faint });
+                                ui.add(egui::Label::new(RichText::new(&k.hostname).color(p.text).strong()).truncate())
+                                    .on_hover_text(format!(
+                                        "{}\nMAC: {}",
+                                        if live_ip.is_some() { "online" } else { "offline" },
+                                        k.mac
+                                    ));
+                            });
+                            cell(ui, w[1], ROW_H, |ui| {
+                                ui.add(
+                                    egui::Label::new(RichText::new(&shown_ip).monospace().color(p.text_muted))
+                                        .truncate(),
                                 );
+                            });
+                            cell(ui, w[2], ROW_H, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format_ago(now.saturating_sub(k.last_connected)))
+                                            .color(p.text_faint),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                            cell(ui, w[3], ROW_H, |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
                                 if k.code.is_some() {
-                                    ui.label(RichText::new("🔑 gespeichert").color(GREEN))
-                                        .on_hover_text(
-                                            "Der Code dieses PCs ist verschlüsselt gespeichert - \
-                                             Verbinden geht ohne Eingabe.",
-                                        );
-                                } else {
-                                    ui.label(RichText::new("–").weak()).on_hover_text(
-                                        "Kein Code gespeichert. Nach der nächsten Verbindung mit \
-                                         eingetipptem Code wird er gespeichert.",
+                                    pill(ui, p.success, "Code").on_hover_text(if en {
+                                        "The code is stored encrypted - connecting needs no input."
+                                    } else {
+                                        "Der Code ist verschlüsselt gespeichert - Verbinden geht ohne Eingabe."
+                                    });
+                                }
+                                if let Some(fp) = &k.fingerprint {
+                                    pill(ui, p.accent, if en { "Certificate" } else { "Zertifikat" }).on_hover_text(
+                                        format!(
+                                            "{}\n{}",
+                                            if en {
+                                                "Saved certificate fingerprint:"
+                                            } else {
+                                                "Gespeicherter Fingerabdruck des Zertifikats:"
+                                            },
+                                            fp.to_uppercase()
+                                        ),
                                     );
                                 }
-                                match &k.fingerprint {
-                                    Some(fp) => {
-                                        ui.label(
-                                            RichText::new(format!("🔒 {}", tls::short_fingerprint(fp)))
-                                                .monospace()
-                                                .color(GREEN),
-                                        )
-                                        .on_hover_text(format!(
-                                            "Gespeicherter Fingerabdruck des Zertifikats:\n{}\n\
-                                             Muss mit der Anzeige auf dem Ziel-PC übereinstimmen.",
-                                            fp.to_uppercase()
-                                        ));
-                                    }
-                                    None => {
-                                        ui.label(RichText::new("–").weak()).on_hover_text(
-                                            "Noch nicht verschlüsselt verbunden - wird bei der \
-                                             nächsten Verbindung gespeichert.",
-                                        );
-                                    }
+                                if k.code.is_none() && k.fingerprint.is_none() {
+                                    ui.label(RichText::new("–").color(p.text_faint));
                                 }
-                                let saved = self.uses_saved_code(Some(i));
-                                let label = if saved { "🔑 Direkt verbinden" } else { "🔌 Verbinden" };
-                                if ui
-                                    .add_enabled(
-                                        is_disconnected && shown_ip != NO_MAC && self.has_code(Some(i)),
-                                        primary_button(label, accent),
-                                    )
-                                    .on_hover_text(if saved {
-                                        "Mit dem gespeicherten Code verbinden - keine Eingabe nötig."
+                            });
+                            cell_right(ui, w[4], ROW_H, |ui| {
+                                if link_button(ui, p, if en { "Remove" } else { "Entfernen" })
+                                    .on_hover_text(if en {
+                                        "Remove from the list (the saved code is deleted too)."
                                     } else {
-                                        "Erneut mit diesem PC verbinden (Code siehe oben)."
+                                        "Aus der Liste entfernen (auch der gespeicherte Code wird gelöscht)."
                                     })
-                                    .on_disabled_hover_text(
-                                        "Bitte oben den aktuellen Verbindungscode des Ziel-PCs eintragen.",
-                                    )
-                                    .clicked()
-                                {
-                                    connect_target = Some((shown_ip.clone(), Some(i)));
-                                }
-                                if ui
-                                    .small_button("🗑")
-                                    .on_hover_text("Aus der Liste entfernen (auch der gespeicherte Code wird gelöscht)")
                                     .clicked()
                                 {
                                     forget = Some(i);
                                 }
-                                ui.end_row();
-                            }
+                                if ui
+                                    .add_enabled(
+                                        is_disconnected && shown_ip != NO_MAC && self.has_code(Some(i)),
+                                        primary_button(p, if en { "Connect" } else { "Verbinden" }),
+                                    )
+                                    .on_disabled_hover_text(if en {
+                                        "Enter the target PC's current connection code above."
+                                    } else {
+                                        "Bitte oben den aktuellen Verbindungscode des Ziel-PCs eintragen."
+                                    })
+                                    .clicked()
+                                {
+                                    connect_target = Some((shown_ip.clone(), Some(i)));
+                                }
+                            });
                         });
-                });
+                    });
+                }
+            });
         }
 
+        if rescan {
+            self.start_scan(false);
+        }
         if let Some((i, new_fp)) = show_alert {
             self.raise_cert_alert(i, new_fp);
         }
@@ -2284,420 +2351,543 @@ impl RemotePanel {
         }
     }
 
-    fn connection_bar(&mut self, ui: &mut egui::Ui, accent: Color32) {
-        let is_disconnected = matches!(self.state, ConnState::Disconnected);
-        let is_connecting = matches!(self.state, ConnState::Connecting);
-        egui::Frame::none()
-            .fill(ui.visuals().faint_bg_color)
-            .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-            .rounding(10.0)
-            .inner_margin(egui::Margin::symmetric(14.0, 10.0))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Ziel-PC").strong());
-                    let addr = ui.add_enabled(
-                        is_disconnected,
-                        egui::TextEdit::singleline(&mut self.address)
-                            .hint_text("IP-Adresse, z. B. 192.168.4.123")
-                            .font(egui::FontId::proportional(16.0))
-                            .desired_width(200.0),
-                    );
-                    ui.add_space(10.0);
-                    ui.label(RichText::new("Code").strong());
-                    let pw = ui.add_enabled(
-                        is_disconnected,
-                        egui::TextEdit::singleline(&mut self.password)
-                            .password(!self.show_password)
-                            .hint_text("nur beim 1. Mal nötig")
-                            .font(egui::FontId::proportional(16.0))
-                            .desired_width(190.0),
-                    );
-                    ui.add_enabled_ui(is_disconnected, |ui| {
-                        ui.toggle_value(&mut self.show_password, "👁")
-                            .on_hover_text("Code anzeigen");
-                    });
-                    ui.add_space(10.0);
-
-                    let enter = (addr.lost_focus() || pw.lost_focus())
-                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if is_disconnected {
-                        let known = self.known_by_ip(&self.address);
-                        let can_connect = !self.address.trim().is_empty() && self.has_code(known);
-                        if ui
-                            .add_enabled(can_connect, primary_button("🔌 Verbinden", accent))
-                            .clicked()
-                            || (enter && can_connect)
-                        {
-                            self.connect_known(known);
-                        }
-                    } else if is_connecting {
-                        ui.spinner();
-                    } else if ui.add(primary_button("✖ Trennen", RED)).clicked() {
-                        self.disconnect();
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        match &self.state {
-                            ConnState::Disconnected => pill(ui, Color32::GRAY, "Nicht verbunden"),
-                            ConnState::Connecting => pill(ui, AMBER, "Verbinde ..."),
-                            ConnState::Connected {
-                                hostname,
-                                agent_version,
-                            } => {
-                                let hint = format!("Abk-WingetApp {agent_version} auf dem Ziel-PC");
-                                ui.scope(|ui| pill(ui, GREEN, format!("Verbunden mit {hostname}")))
-                                    .response
-                                    .on_hover_text(hint);
-                            }
-                        }
-                    });
-                });
-            });
-    }
-
-    fn updates_tab(&mut self, ui: &mut egui::Ui, list_h: f32) {
+    fn updates_card(&mut self, ui: &mut egui::Ui, p: &Palette, en: bool) {
         let host = self.hostname();
         let busy = self.is_busy();
+        let mut reload = false;
+        let mut install = false;
 
-        // Fortschritt laufender Update-Aufträge
-        if let Some(job) = &self.running {
-            match &job.kind {
-                JobKind::ListUpgrades => {
-                    ui.add_space(20.0);
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(RichText::new(format!("Updates werden auf {host} ermittelt ...")).size(16.0));
-                    });
-                    return;
+        card(ui, p, |ui| {
+            // Fortschritt laufender Update-Aufträge
+            if let Some(job) = &self.running {
+                match &job.kind {
+                    JobKind::ListUpgrades => {
+                        loading(
+                            ui,
+                            p,
+                            &if en {
+                                format!("Looking for updates on {host} …")
+                            } else {
+                                format!("Updates werden auf {host} ermittelt …")
+                            },
+                        );
+                        return;
+                    }
+                    JobKind::InstallUpgrades { items, .. } => {
+                        let done = job.steps_done.min(items.len());
+                        let current = items.get(done).map(|i| i.name.as_str()).unwrap_or("…");
+                        loading(
+                            ui,
+                            p,
+                            &if en {
+                                format!(
+                                    "Installing update {} of {}: {current}",
+                                    (done + 1).min(items.len()),
+                                    items.len()
+                                )
+                            } else {
+                                format!(
+                                    "Installiere Update {} von {}: {current}",
+                                    (done + 1).min(items.len()),
+                                    items.len()
+                                )
+                            },
+                        );
+                        ui.add_space(10.0);
+                        ui.add(
+                            egui::ProgressBar::new(done as f32 / items.len().max(1) as f32)
+                                .show_percentage()
+                                .rounding(6.0)
+                                .animate(true),
+                        );
+                        ui.add_space(6.0);
+                        faint(
+                            ui,
+                            p,
+                            if en {
+                                "What is done appears in the activity console."
+                            } else {
+                                "Was erledigt ist, steht in der Aktivitätskonsole."
+                            },
+                        );
+                        return;
+                    }
+                    _ => {}
                 }
-                JobKind::InstallUpgrades { items, .. } => {
-                    let done = job.steps_done.min(items.len());
-                    let current = items
-                        .get(done)
-                        .map(|i| i.name.as_str())
-                        .unwrap_or("abschließen");
-                    ui.add_space(20.0);
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(
-                            RichText::new(format!(
-                                "Installiere Update {} von {}: {current}",
-                                (done + 1).min(items.len()),
-                                items.len()
-                            ))
-                            .size(16.0),
+            }
+
+            let count = self.upgrade_items.len();
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        !busy,
+                        secondary_button(p, if en { "Search again" } else { "Neu suchen" }),
+                    )
+                    .clicked()
+                {
+                    reload = true;
+                }
+                if count > 0 {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let selected = self.upgrade_items.iter().filter(|i| i.selected).count();
+                        muted(
+                            ui,
+                            p,
+                            if en {
+                                format!("{selected} of {count} selected")
+                            } else {
+                                format!("{selected} von {count} ausgewählt")
+                            },
                         );
                     });
-                    ui.add_space(8.0);
-                    ui.add(
-                        egui::ProgressBar::new(done as f32 / items.len().max(1) as f32)
-                            .show_percentage()
-                            .animate(true),
-                    );
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("Was erledigt ist, steht unten in der Ausgabe.").weak(),
-                    );
-                    return;
                 }
-                _ => {}
-            }
-        }
+            });
+            ui.add_space(10.0);
 
-        let count = self.upgrade_items.len();
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(!busy, egui::Button::new("🔄 Neu suchen"))
-                .clicked()
-            {
-                self.upgrades_loaded = false;
-            }
-            if count > 0 {
-                ui.label(RichText::new(format!("{count} Update(s) verfügbar")).strong());
-                ui.add_space(12.0);
-                if ui.button("Alle auswählen").clicked() {
-                    self.upgrade_items.iter_mut().for_each(|i| i.selected = true);
+            if count == 0 {
+                if self.upgrades_loaded {
+                    empty_state(
+                        ui,
+                        p,
+                        if en { "All up to date" } else { "Alles aktuell" },
+                        &if en {
+                            format!("No updates available on {host}.")
+                        } else {
+                            format!("Auf {host} sind keine Updates verfügbar.")
+                        },
+                    );
                 }
-                if ui.button("Keine auswählen").clicked() {
-                    self.upgrade_items.iter_mut().for_each(|i| i.selected = false);
-                }
+                return;
             }
-        });
-        ui.add_space(4.0);
 
-        if count == 0 {
-            if self.upgrades_loaded {
-                ui.add_space(24.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(RichText::new("✅ Alles aktuell").size(22.0).strong().color(GREEN));
-                    ui.label(RichText::new(format!("Auf {host} sind keine Updates verfügbar.")).weak());
+            let w = col_widths(ui.available_width(), &[28.0, 1.0, 0.8, 120.0, 120.0]);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = GAP;
+                cell(ui, w[0], 26.0, |ui| {
+                    crate::select_all_checkbox(ui, &mut self.upgrade_items);
+                });
+                for (i, text) in [
+                    if en { "Program" } else { "Programm" },
+                    if en { "Package ID" } else { "Paket-ID" },
+                    if en { "Installed" } else { "Installiert" },
+                    if en { "New" } else { "Neu" },
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    cell(ui, w[i + 1], 26.0, |ui| table_header(ui, p, text));
+                }
+            });
+            for (row, item) in self.upgrade_items.iter_mut().enumerate() {
+                hline(ui, p);
+                ui.push_id(("upd", row), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = GAP;
+                        cell(ui, w[0], 40.0, |ui| {
+                            ui.checkbox(&mut item.selected, "");
+                        });
+                        cell(ui, w[1], 40.0, |ui| {
+                            ui.add(egui::Label::new(RichText::new(&item.name).color(p.text)).truncate())
+                                .on_hover_text(&item.name);
+                        });
+                        cell(ui, w[2], 40.0, |ui| {
+                            ui.add(egui::Label::new(RichText::new(&item.id).small().color(p.text_faint)).truncate());
+                        });
+                        cell(ui, w[3], 40.0, |ui| {
+                            ui.label(RichText::new(&item.installed_version).color(p.text_muted));
+                        });
+                        cell(ui, w[4], 40.0, |ui| {
+                            ui.label(RichText::new(&item.available_version).color(p.success).strong());
+                        });
+                    });
                 });
             }
-            return;
+
+            ui.add_space(14.0);
+            let selected = self.upgrade_items.iter().filter(|i| i.selected).count();
+            let label = match (selected, en) {
+                (0, true) => "Tick programs to update".to_string(),
+                (0, false) => "Programme zum Aktualisieren anhaken".to_string(),
+                (n, true) => format!("Install {n} update(s) on {host}"),
+                (n, false) => format!("{n} Update(s) auf {host} installieren"),
+            };
+            if ui
+                .add_enabled(selected > 0 && !busy, primary_button(p, label))
+                .clicked()
+            {
+                install = true;
+            }
+        });
+
+        if reload {
+            self.upgrades_loaded = false;
         }
-
-        egui::ScrollArea::vertical()
-            .id_source("remote_upgrades")
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-            .max_height(list_h.max(80.0))
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                egui::Grid::new("remote_upgrade_grid")
-                    .num_columns(5)
-                    .striped(true)
-                    .spacing([18.0, 8.0])
-                    .show(ui, |ui| {
-                        // Kästchen über der Liste: alle an-/abhaken.
-                        crate::select_all_checkbox(ui, &mut self.upgrade_items);
-                        ui.label(RichText::new("Programm").strong());
-                        ui.label(RichText::new("Paket-ID").strong());
-                        ui.label(RichText::new("Installiert").strong());
-                        ui.label(RichText::new("Neu").strong());
-                        ui.end_row();
-                        for item in &mut self.upgrade_items {
-                            ui.checkbox(&mut item.selected, "");
-                            ui.label(RichText::new(&item.name).strong());
-                            ui.label(RichText::new(&item.id).weak());
-                            ui.label(&item.installed_version);
-                            ui.label(RichText::new(&item.available_version).color(GREEN).strong());
-                            ui.end_row();
-                        }
-                    });
-            });
-
-        ui.add_space(8.0);
-        let selected = self.upgrade_items.iter().filter(|i| i.selected).count();
-        let label = match selected {
-            0 => "Programme zum Aktualisieren anhaken".to_string(),
-            1 => "⬆  1 Update auf dem Ziel-PC installieren".to_string(),
-            n => format!("⬆  {n} Updates auf dem Ziel-PC installieren"),
-        };
-        if ui
-            .add_enabled(selected > 0 && !busy, primary_button(label, GREEN).min_size(egui::vec2(320.0, 38.0)))
-            .clicked()
-        {
+        if install {
             self.install_selected_upgrades();
         }
     }
 
-    fn install_tab(&mut self, ui: &mut egui::Ui, accent: Color32, list_h: f32) {
+    fn install_card(&mut self, ui: &mut egui::Ui, p: &Palette, en: bool) {
         let host = self.hostname();
-        let resp = big_input(
-            ui,
-            &mut self.search_text,
-            "🔍",
-            "Programm suchen, z. B. Firefox, 7-Zip, VLC ...",
-            accent,
-        );
-        if resp.changed() {
-            self.search_edited_at = Instant::now();
-        }
-        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-            // Sofort suchen statt auf die Tipp-Pause zu warten.
-            self.search_edited_at = Instant::now() - SEARCH_DEBOUNCE;
-        }
-
-        let q = self.search_text.trim().to_string();
-        ui.add_space(4.0);
-        ui.horizontal(|ui| match &self.running {
-            Some(RunningJob {
-                kind: JobKind::Search { query },
-                ..
-            }) => {
-                ui.spinner();
-                ui.label(format!("Suche „{query}“ auf {host} ..."));
-            }
-            Some(RunningJob {
-                kind: JobKind::Install { item },
-                ..
-            }) => {
-                ui.spinner();
-                ui.label(RichText::new(format!("{} wird auf {host} installiert ...", item.name)).strong());
-            }
-            _ if q.chars().count() < MIN_SEARCH_LEN => {
-                ui.label(
-                    RichText::new(format!(
-                        "Mindestens {MIN_SEARCH_LEN} Zeichen eingeben - die Vorschläge kommen direkt von {host}."
-                    ))
-                    .weak(),
-                );
-            }
-            _ if !is_valid_query(&q) => {
-                ui.label(RichText::new("Ungültiger Suchbegriff.").color(RED));
-            }
-            _ if q != self.searched_for => {
-                ui.label(RichText::new("Vorschläge werden gleich geladen ...").weak());
-            }
-            _ if self.search_results.is_empty() => {
-                ui.label(RichText::new(format!("Keine Pakete zu „{q}“ gefunden.")).weak());
-            }
-            _ => {
-                ui.label(
-                    RichText::new(format!("{} Vorschläge für „{q}“", self.search_results.len())).strong(),
-                );
-            }
-        });
-        ui.add_space(4.0);
-
-        if self.search_results.is_empty() || q.chars().count() < MIN_SEARCH_LEN {
-            return;
-        }
         let busy = self.is_busy();
         let mut to_install = None;
-        egui::ScrollArea::vertical()
-            .id_source("remote_search")
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-            .max_height(list_h.max(80.0))
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                egui::Grid::new("remote_search_grid")
-                    .num_columns(5)
-                    .striped(true)
-                    .spacing([18.0, 8.0])
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("Programm").strong());
-                        ui.label(RichText::new("Paket-ID").strong());
-                        ui.label(RichText::new("Version").strong());
-                        ui.label(RichText::new("Quelle").strong());
-                        ui.label("");
-                        ui.end_row();
-                        for item in &self.search_results {
-                            ui.label(RichText::new(&item.name).strong());
-                            ui.label(RichText::new(&item.id).weak());
-                            ui.label(&item.version);
-                            ui.label(&item.source);
+
+        card(ui, p, |ui| {
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut self.search_text)
+                    .hint_text(if en {
+                        "Search program, e.g. Firefox, 7-Zip, VLC …"
+                    } else {
+                        "Programm suchen, z. B. Firefox, 7-Zip, VLC …"
+                    })
+                    .desired_width(f32::INFINITY)
+                    .margin(egui::Margin::symmetric(14.0, 11.0)),
+            );
+            if resp.changed() {
+                self.search_edited_at = Instant::now();
+            }
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                // Sofort suchen statt auf die Tipp-Pause zu warten.
+                self.search_edited_at = Instant::now() - SEARCH_DEBOUNCE;
+            }
+
+            let q = self.search_text.trim().to_string();
+            ui.add_space(8.0);
+            match &self.running {
+                Some(RunningJob {
+                    kind: JobKind::Search { query },
+                    ..
+                }) => loading(
+                    ui,
+                    p,
+                    &if en {
+                        format!("Searching \"{query}\" on {host} …")
+                    } else {
+                        format!("Suche „{query}“ auf {host} …")
+                    },
+                ),
+                Some(RunningJob {
+                    kind: JobKind::Install { item },
+                    ..
+                }) => loading(
+                    ui,
+                    p,
+                    &if en {
+                        format!("{} is being installed on {host} …", item.name)
+                    } else {
+                        format!("{} wird auf {host} installiert …", item.name)
+                    },
+                ),
+                _ if q.chars().count() < MIN_SEARCH_LEN => {
+                    faint(
+                        ui,
+                        p,
+                        if en {
+                            format!(
+                                "Enter at least {MIN_SEARCH_LEN} characters - suggestions come directly from {host}."
+                            )
+                        } else {
+                            format!("Mindestens {MIN_SEARCH_LEN} Zeichen eingeben - die Vorschläge kommen direkt von {host}.")
+                        },
+                    );
+                }
+                _ if !is_valid_query(&q) => {
+                    ui.label(
+                        RichText::new(if en {
+                            "Invalid search term."
+                        } else {
+                            "Ungültiger Suchbegriff."
+                        })
+                        .color(p.danger),
+                    );
+                }
+                _ if q != self.searched_for => {
+                    faint(
+                        ui,
+                        p,
+                        if en {
+                            "Loading suggestions …"
+                        } else {
+                            "Vorschläge werden gleich geladen …"
+                        },
+                    );
+                }
+                _ if self.search_results.is_empty() => {
+                    faint(
+                        ui,
+                        p,
+                        if en {
+                            format!("No packages found for \"{q}\".")
+                        } else {
+                            format!("Keine Pakete zu „{q}“ gefunden.")
+                        },
+                    );
+                }
+                _ => {
+                    muted(
+                        ui,
+                        p,
+                        if en {
+                            format!("{} suggestions for \"{q}\"", self.search_results.len())
+                        } else {
+                            format!("{} Vorschläge für „{q}“", self.search_results.len())
+                        },
+                    );
+                }
+            }
+
+            if self.search_results.is_empty() || q.chars().count() < MIN_SEARCH_LEN {
+                return;
+            }
+            ui.add_space(8.0);
+            let w = col_widths(ui.available_width(), &[1.0, 0.8, 110.0, 90.0, 150.0]);
+            header_row(
+                ui,
+                p,
+                &w,
+                &[
+                    if en { "Program" } else { "Programm" },
+                    if en { "Package ID" } else { "Paket-ID" },
+                    "Version",
+                    if en { "Source" } else { "Quelle" },
+                    "",
+                ],
+            );
+            for (row, item) in self.search_results.iter().enumerate() {
+                hline(ui, p);
+                ui.push_id(("search", row), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = GAP;
+                        cell(ui, w[0], ROW_H, |ui| {
+                            ui.add(egui::Label::new(RichText::new(&item.name).color(p.text)).truncate())
+                                .on_hover_text(&item.name);
+                        });
+                        cell(ui, w[1], ROW_H, |ui| {
+                            ui.add(egui::Label::new(RichText::new(&item.id).small().color(p.text_faint)).truncate())
+                                .on_hover_text(&item.id);
+                        });
+                        cell(ui, w[2], ROW_H, |ui| {
+                            ui.label(RichText::new(&item.version).color(p.text_muted));
+                        });
+                        cell(ui, w[3], ROW_H, |ui| {
+                            ui.label(RichText::new(&item.source).color(p.text_muted));
+                        });
+                        cell_right(ui, w[4], ROW_H, |ui| {
                             let valid = is_valid_package_id(&item.id);
-                            let btn = ui
-                                .add_enabled(!busy && valid, primary_button("⬇ Installieren", accent))
-                                .on_disabled_hover_text(if valid {
-                                    "Bitte warten, bis der laufende Vorgang fertig ist."
-                                } else {
-                                    "Diese Paket-ID ist abgeschnitten oder ungültig."
-                                });
-                            if btn.clicked() {
+                            if ui
+                                .add_enabled(
+                                    !busy && valid,
+                                    primary_button(p, if en { "Install" } else { "Installieren" }),
+                                )
+                                .on_disabled_hover_text(match (valid, en) {
+                                    (true, true) => "Please wait until the current operation has finished.",
+                                    (true, false) => "Bitte warten, bis der laufende Vorgang fertig ist.",
+                                    (false, true) => "This package ID is truncated or invalid.",
+                                    (false, false) => "Diese Paket-ID ist abgeschnitten oder ungültig.",
+                                })
+                                .clicked()
+                            {
                                 to_install = Some(item.clone());
                             }
-                            ui.end_row();
-                        }
+                        });
                     });
-            });
+                });
+            }
+        });
+
         if let Some(item) = to_install {
             self.install(item);
         }
     }
 
-    fn uninstall_tab(&mut self, ui: &mut egui::Ui, accent: Color32, list_h: f32) {
+    fn uninstall_card(&mut self, ui: &mut egui::Ui, p: &Palette, en: bool) {
         let host = self.hostname();
-        big_input(
-            ui,
-            &mut self.uninstall_filter,
-            "🔍",
-            "Installierte Programme filtern ...",
-            accent,
-        );
-        ui.add_space(4.0);
         let busy = self.is_busy();
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(!busy, egui::Button::new("🔄 Liste neu laden"))
-                .clicked()
-            {
-                self.installed_loaded = false;
-            }
+        let mut reload = false;
+        let mut to_remove = None;
+
+        card(ui, p, |ui| {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.uninstall_filter)
+                        .hint_text(if en {
+                            "Filter installed programs …"
+                        } else {
+                            "Installierte Programme filtern …"
+                        })
+                        .desired_width(320.0)
+                        .margin(egui::Margin::symmetric(12.0, 9.0)),
+                );
+                if ui
+                    .add_enabled(
+                        !busy,
+                        secondary_button(p, if en { "Reload list" } else { "Liste neu laden" }),
+                    )
+                    .clicked()
+                {
+                    reload = true;
+                }
+            });
+            ui.add_space(8.0);
             match &self.running {
                 Some(RunningJob {
                     kind: JobKind::ListInstalled,
                     ..
-                }) => {
-                    ui.spinner();
-                    ui.label(format!("Lade installierte Programme von {host} ..."));
-                }
+                }) => loading(
+                    ui,
+                    p,
+                    &if en {
+                        format!("Loading installed programs from {host} …")
+                    } else {
+                        format!("Lade installierte Programme von {host} …")
+                    },
+                ),
                 Some(RunningJob {
                     kind: JobKind::Uninstall { item },
                     ..
-                }) => {
-                    ui.spinner();
-                    ui.label(RichText::new(format!("{} wird deinstalliert ...", item.name)).strong());
-                }
+                }) => loading(
+                    ui,
+                    p,
+                    &if en {
+                        format!("{} is being uninstalled …", item.name)
+                    } else {
+                        format!("{} wird deinstalliert …", item.name)
+                    },
+                ),
                 _ => {
-                    ui.label(format!("{} Programme auf {host} installiert", self.installed.len()));
+                    faint(
+                        ui,
+                        p,
+                        if en {
+                            format!("{} programs installed on {host}", self.installed.len())
+                        } else {
+                            format!("{} Programme auf {host} installiert", self.installed.len())
+                        },
+                    );
                 }
             }
-        });
-        ui.add_space(4.0);
+            if self.installed.is_empty() {
+                return;
+            }
+            ui.add_space(8.0);
 
-        let filter = self.uninstall_filter.trim().to_lowercase();
-        let mut to_remove = None;
-        egui::ScrollArea::vertical()
-            .id_source("remote_installed")
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-            .max_height(list_h.max(80.0))
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                egui::Grid::new("remote_installed_grid")
-                    .num_columns(4)
-                    .striped(true)
-                    .spacing([18.0, 8.0])
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("Programm").strong());
-                        ui.label(RichText::new("Paket-ID").strong());
-                        ui.label(RichText::new("Version").strong());
-                        ui.label("");
-                        ui.end_row();
-                        for item in self.installed.iter().filter(|i| {
-                            filter.is_empty()
-                                || i.name.to_lowercase().contains(&filter)
-                                || i.id.to_lowercase().contains(&filter)
-                        }) {
-                            ui.label(RichText::new(&item.name).strong());
-                            ui.label(RichText::new(&item.id).weak());
-                            ui.label(&item.version);
+            let filter = self.uninstall_filter.trim().to_lowercase();
+            let w = col_widths(ui.available_width(), &[1.0, 0.8, 120.0, 150.0]);
+            header_row(
+                ui,
+                p,
+                &w,
+                &[
+                    if en { "Program" } else { "Programm" },
+                    if en { "Package ID" } else { "Paket-ID" },
+                    "Version",
+                    "",
+                ],
+            );
+            for (row, item) in self
+                .installed
+                .iter()
+                .filter(|i| {
+                    filter.is_empty()
+                        || i.name.to_lowercase().contains(&filter)
+                        || i.id.to_lowercase().contains(&filter)
+                })
+                .enumerate()
+            {
+                hline(ui, p);
+                ui.push_id(("inst", row), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = GAP;
+                        cell(ui, w[0], ROW_H, |ui| {
+                            ui.add(egui::Label::new(RichText::new(&item.name).color(p.text)).truncate())
+                                .on_hover_text(&item.name);
+                        });
+                        cell(ui, w[1], ROW_H, |ui| {
+                            ui.add(egui::Label::new(RichText::new(&item.id).small().color(p.text_faint)).truncate())
+                                .on_hover_text(&item.id);
+                        });
+                        cell(ui, w[2], ROW_H, |ui| {
+                            ui.add(egui::Label::new(RichText::new(&item.version).color(p.text_muted)).truncate());
+                        });
+                        cell_right(ui, w[3], ROW_H, |ui| {
                             let valid = is_valid_package_id(&item.id);
-                            let btn = ui
-                                .add_enabled(!busy && valid, primary_button("🗑 Deinstallieren", RED))
-                                .on_disabled_hover_text(if valid {
-                                    "Bitte warten, bis der laufende Vorgang fertig ist."
-                                } else {
-                                    "Dieses Programm ist nicht über winget verwaltet und kann \
-                                     nur in den Windows-Einstellungen entfernt werden."
-                                });
-                            if btn.clicked() {
+                            if ui
+                                .add_enabled(
+                                    !busy && valid,
+                                    danger_button(p, if en { "Uninstall" } else { "Deinstallieren" }),
+                                )
+                                .on_disabled_hover_text(match (valid, en) {
+                                    (true, true) => "Please wait until the current operation has finished.",
+                                    (true, false) => "Bitte warten, bis der laufende Vorgang fertig ist.",
+                                    (false, true) => "Not managed by winget - can only be removed in Windows Settings.",
+                                    (false, false) => {
+                                        "Dieses Programm ist nicht über winget verwaltet und kann nur in den \
+                                         Windows-Einstellungen entfernt werden."
+                                    }
+                                })
+                                .clicked()
+                            {
                                 to_remove = Some(item.clone());
                             }
-                            ui.end_row();
-                        }
+                        });
                     });
-            });
+                });
+            }
+        });
+
+        if reload {
+            self.installed_loaded = false;
+        }
         if to_remove.is_some() {
             self.confirm_uninstall = to_remove;
         }
     }
 
-    fn confirm_uninstall_window(&mut self, ctx: &egui::Context) {
+    /// Rückfrage, bevor ein Programm auf dem Ziel-PC entfernt wird.
+    fn confirm_uninstall_dialog(&mut self, ctx: &egui::Context, p: &Palette, en: bool) {
         let Some(item) = self.confirm_uninstall.clone() else {
             return;
         };
         let host = self.hostname();
         let mut decision = None;
-        egui::Window::new("Programm deinstallieren?")
+        egui::Window::new("remote_confirm_uninstall")
             .id(egui::Id::new("remote_confirm_uninstall"))
-            .min_width(420.0)
+            .title_bar(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
+                ui.set_width(420.0);
                 ui.label(
-                    RichText::new(format!("{} wirklich von {host} entfernen?", item.name))
-                        .size(16.0)
-                        .strong(),
+                    RichText::new(if en {
+                        format!("Really remove {} from {host}?", item.name)
+                    } else {
+                        format!("{} wirklich von {host} entfernen?", item.name)
+                    })
+                    .font(semibold(18.0))
+                    .color(p.text),
                 );
-                ui.label(RichText::new(format!("Paket-ID: {}", item.id)).weak());
-                ui.add_space(10.0);
+                ui.add_space(2.0);
+                faint(
+                    ui,
+                    p,
+                    format!("{}: {}", if en { "Package ID" } else { "Paket-ID" }, item.id),
+                );
+                ui.add_space(14.0);
                 ui.horizontal(|ui| {
-                    if ui.add(primary_button("🗑 Ja, deinstallieren", RED)).clicked() {
+                    if ui
+                        .add(danger_button(
+                            p,
+                            if en { "Yes, uninstall" } else { "Ja, deinstallieren" },
+                        ))
+                        .clicked()
+                    {
                         decision = Some(true);
                     }
-                    if ui.add(egui::Button::new("Abbrechen").min_size(egui::vec2(0.0, 32.0))).clicked() {
+                    if ui
+                        .add(secondary_button(p, if en { "Cancel" } else { "Abbrechen" }))
+                        .clicked()
+                    {
                         decision = Some(false);
                     }
                 });
@@ -2711,45 +2901,82 @@ impl RemotePanel {
             None => {}
         }
     }
+}
 
-    fn output_panel(&mut self, ui: &mut egui::Ui, height: f32) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Ausgabe").strong().size(15.0));
-            ui.add_space(12.0);
-            ui.checkbox(&mut self.show_details, "winget-Details anzeigen");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("Leeren").clicked() {
-                    self.lines.clear();
-                }
-            });
-        });
-        let show_details = self.show_details;
-        egui::Frame::none()
-            .fill(TERM_BG)
-            .rounding(8.0)
-            .inner_margin(egui::Margin::same(10.0))
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_source("remote_output")
-                    .max_height(height)
-                    .auto_shrink([false, false])
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        for line in self
-                            .lines
-                            .iter()
-                            .filter(|l| show_details || !l.kind.is_detail())
-                        {
-                            ui.label(
-                                RichText::new(&line.text)
-                                    .monospace()
-                                    .color(line.kind.color()),
-                            );
-                        }
-                    });
-            });
+// ----------------------------------------------------------------------
+// Tabellen-Helfer: feste Spaltenbreiten, damit Buttons immer ganz sichtbar
+// bleiben und lange Namen sauber gekürzt werden.
+// ----------------------------------------------------------------------
+
+/// Abstand zwischen den Spalten.
+const GAP: f32 = 14.0;
+/// Zeilenhöhe der Tabellen.
+const ROW_H: f32 = 46.0;
+
+/// Spaltenbreiten aus einer Vorgabe: Werte über 1 sind feste Pixel, Werte bis
+/// 1 sind Anteile am restlichen Platz, 0 blendet die Spalte aus.
+fn col_widths(total: f32, spec: &[f32]) -> Vec<f32> {
+    let fixed: f32 = spec.iter().filter(|s| **s > 1.0).sum();
+    let weights: f32 = spec.iter().filter(|s| **s > 0.0 && **s <= 1.0).sum();
+    let shown = spec.iter().filter(|s| **s > 0.0).count();
+    let gaps = GAP * (shown.saturating_sub(1)) as f32;
+    let rest = (total - fixed - gaps).max(80.0 * weights.max(1.0));
+    spec.iter()
+        .map(|s| {
+            if *s > 1.0 {
+                *s
+            } else {
+                (rest * s / weights.max(0.001)).floor()
+            }
+        })
+        .collect()
+}
+
+/// Zelle mit fester Breite, Inhalt links. Breite 0 = Spalte ausgeblendet.
+fn cell(ui: &mut egui::Ui, width: f32, height: f32, add: impl FnOnce(&mut egui::Ui)) {
+    if width <= 0.0 {
+        return;
     }
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_width(width);
+            ui.set_min_height(height);
+            ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+            add(ui);
+        },
+    );
+}
+
+/// Zelle mit fester Breite, Inhalt rechtsbündig (Buttons).
+fn cell_right(ui: &mut egui::Ui, width: f32, height: f32, add: impl FnOnce(&mut egui::Ui)) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, height),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            ui.set_width(width);
+            ui.set_min_height(height);
+            add(ui);
+        },
+    );
+}
+
+fn header_row(ui: &mut egui::Ui, p: &Palette, widths: &[f32], titles: &[&str]) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = GAP;
+        for (w, t) in widths.iter().zip(titles) {
+            cell(ui, *w, 26.0, |ui| {
+                ui.add(egui::Label::new(RichText::new(*t).small().color(p.text_faint)).truncate());
+            });
+        }
+    });
+}
+
+/// Feine Trennlinie zwischen Tabellenzeilen.
+fn hline(ui: &mut egui::Ui, p: &Palette) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, p.border);
 }
 
 #[cfg(test)]
@@ -2771,10 +2998,7 @@ mod tests {
     /// Startet einen minimalen Ziel-PC (TLS + Protokoll 4) für genau eine
     /// Verbindung. Liefert Adresse, Fingerabdruck und am Ende die Liste der
     /// empfangenen Nachrichtentypen.
-    fn fake_agent(
-        code: &'static str,
-        mode: Fake,
-    ) -> (SocketAddr, String, std::thread::JoinHandle<Vec<String>>) {
+    fn fake_agent(code: &'static str, mode: Fake) -> (SocketAddr, String, std::thread::JoinHandle<Vec<String>>) {
         let identity = tls::AgentIdentity::generate().unwrap();
         let fp = identity.fingerprint.clone();
         let config = identity.server_config().unwrap();
@@ -2795,7 +3019,13 @@ mod tests {
             seen.push("hello".to_string());
             let cn = hex_decode(&client_nonce.unwrap()).unwrap();
             let nonce = random_nonce();
-            write_msg(conn.get_mut(), &AgentMessage::Challenge { nonce: hex_encode(&nonce) }).unwrap();
+            write_msg(
+                conn.get_mut(),
+                &AgentMessage::Challenge {
+                    nonce: hex_encode(&nonce),
+                },
+            )
+            .unwrap();
             match read_msg::<_, ClientMessage>(&mut conn) {
                 Ok(Some(ClientMessage::Discover)) => {
                     seen.push("discover".into());
@@ -2858,7 +3088,10 @@ mod tests {
         let io = std::thread::spawn(move || io_loop(1, session.tls, session.lines, out_rx, ui_tx));
         out_tx.send(ClientMessage::Ping).unwrap();
         match ui_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
-            UiEvent::Agent { msg: AgentMessage::Pong, .. } => {}
+            UiEvent::Agent {
+                msg: AgentMessage::Pong,
+                ..
+            } => {}
             _ => panic!("Pong erwartet"),
         }
         drop(out_tx); // Oberfläche trennt
@@ -3036,7 +3269,12 @@ mod tests {
             name: n.into(),
             ..Default::default()
         };
-        let mut items = vec![mk("Waterfox"), mk("Firefox Nightly"), mk("Mozilla Firefox"), mk("Firefox")];
+        let mut items = vec![
+            mk("Waterfox"),
+            mk("Firefox Nightly"),
+            mk("Mozilla Firefox"),
+            mk("Firefox"),
+        ];
         sort_suggestions(&mut items, "fire");
         let names: Vec<_> = items.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(names, ["Firefox", "Firefox Nightly", "Mozilla Firefox", "Waterfox"]);
