@@ -1,0 +1,7 @@
+# Build-Ergebnisse
+/target/
+/src/target/
+# Fertige Installer (werden mit ww.iss neu gebaut)
+/Output/
+# Ausgabe einer lokalen Programmliste
+/downloads

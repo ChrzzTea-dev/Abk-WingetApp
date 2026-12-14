@@ -1,0 +1,18 @@
+[package]
+name = "Abk-WingetApp"
+version = "0.6.0"
+edition = "2021"
+
+[dependencies]
+eframe = "0.28"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+hmac = "0.12"
+sha2 = "0.10"
+rand = "0.8"
+embed-resource = "2.5"
+# TLS-Verschlüsselung (nur die "ring"-Kryptografie: baut unter Windows ohne CMake/NASM)
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
+# Selbstsigniertes Zertifikat für jeden Ziel-PC
+rcgen = { version = "0.13", default-features = false, features = ["ring", "crypto"] }
+
