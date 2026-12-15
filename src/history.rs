@@ -16,8 +16,6 @@ pub struct HistoryEntry {
     pub changes_en: Vec<String>,
     /// `true`, wenn die Version nur von GitHub kommt (noch nicht in dieser App).
     pub online_only: bool,
-    /// Download-Link (nur bei Online-Einträgen).
-    pub download_url: String,
 }
 
 impl HistoryEntry {
@@ -58,7 +56,6 @@ pub fn parse_changelog(text: &str) -> Vec<HistoryEntry> {
                 changes: Vec::new(),
                 changes_en: Vec::new(),
                 online_only: false,
-                download_url: String::new(),
             });
         } else if let Some(en) = line.strip_prefix("EN:") {
             if let Some(last) = out.last_mut() {
@@ -121,7 +118,6 @@ pub fn merge(mut local: Vec<HistoryEntry>, releases: &[ReleaseEntry]) -> Vec<His
             changes: parse_release_notes(&r.notes),
             changes_en: Vec::new(),
             online_only: true,
-            download_url: r.download_url.clone(),
         });
     }
     local.sort_by(|a, b| {

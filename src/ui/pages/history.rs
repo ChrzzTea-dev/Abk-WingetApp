@@ -69,9 +69,6 @@ impl WingetApp {
                             "New on GitHub - not installed yet",
                         ),
                     );
-                    if !entry.download_url.is_empty() {
-                        ui.hyperlink_to(self.t("Herunterladen", "Download"), &entry.download_url);
-                    }
                 }
             });
             ui.add_space(8.0);

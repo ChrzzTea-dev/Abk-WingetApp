@@ -6,6 +6,12 @@ optional "  EN: English text" - das ist die englische Fassung für die
 Versionshistorie in der App. Fehlt die EN-Zeile, wird der deutsche Text gezeigt.
 -->
 
+## 0.8.1 - 2026-12-15
+- Versionshistorie: 0.6.1, 0.6.2 und 0.6.3 haben jetzt richtige Beschreibungen und stehen nicht mehr als "noch nicht installiert" da.
+  EN: Version history: 0.6.1, 0.6.2 and 0.6.3 now have proper descriptions and are no longer shown as "not installed yet".
+- Der Link "Herunterladen" neben den Versionen ist weg. Gibt es eine neuere Version, zeigt sie wie bisher das Dashboard.
+  EN: The "Download" link next to the versions is gone. If there is a newer version, the dashboard still shows it.
+
 ## 0.8.0 - 2026-12-15
 - Wichtig: Diese Version muss auf allen PCs installiert sein, die sich verbinden sollen. Mit älteren Versionen klappt die Verbindung nicht mehr.
   EN: Important: this version must be installed on all PCs that should connect. Connections to older versions no longer work.
@@ -53,6 +59,22 @@ Versionshistorie in der App. Fehlt die EN-Zeile, wird der deutsche Text gezeigt.
   EN: New app icon in the sidebar and the window frame.
 - Der Programmcode ist auf mehrere Dateien aufgeteilt (vorher eine große main.rs).
   EN: The source code is split into several files (previously one large main.rs).
+
+## 0.6.3 - 2026-12-01
+- Die Versionshistorie wird automatisch ergänzt: Neue Versionen von GitHub erscheinen von selbst im Zeitstrahl.
+  EN: The version history is extended automatically: new versions from GitHub appear in the timeline by themselves.
+- Die Beschreibungen der Versionen stehen jetzt in einer eigenen Datei statt im Programmcode.
+  EN: The version descriptions are now kept in a separate file instead of in the program code.
+
+## 0.6.2 - 2026-11-30
+- Versionen werden übersichtlicher dargestellt: Eine Grafik zeigt alle Versionen, ein Klick zeigt die Änderungen.
+  EN: Versions are shown more clearly: a graphic shows all versions, and a click shows what changed.
+- Die App prüft beim Start, ob es auf GitHub eine neuere Version gibt, und weist darauf hin.
+  EN: At startup, the app checks whether a newer version is available on GitHub and tells you about it.
+
+## 0.6.1 - 2026-11-09
+- Testversion, um das Veröffentlichen über GitHub auszuprobieren. Keine neuen Funktionen.
+  EN: Test version to try out publishing through GitHub. No new features.
 
 ## 0.6.0 - 2026-11-03
 - Sicherheit: Die gesamte Fernsteuerung läuft jetzt verschlüsselt (TLS 1.3). Niemand im Netzwerk kann mehr mitlesen, welche Programme installiert werden, oder Befehle unterwegs verändern - auch die Netzwerk-Suche ist verschlüsselt.
