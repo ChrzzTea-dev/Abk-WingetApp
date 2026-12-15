@@ -49,6 +49,8 @@ pub(crate) enum TerminalMsg {
     /// Zwischenergebnis eines Befehls mit mehreren Schritten (z. B. ein
     /// Paket von mehreren Updates). Beendet den Befehl NICHT.
     Progress { text: String, summary: String },
+    /// Hinweiszeile für die Konsole, ändert am laufenden Befehl nichts.
+    Info(String),
     /// Ergebnis der Versionsabfrage (für die Statusleiste unten rechts).
     VersionResult(String),
     /// Ergebnis von "winget upgrade", bereits in einzelne Pakete geparst.
@@ -85,6 +87,8 @@ pub(crate) struct RemoteSession {
     pub(crate) ip: IpAddr,
     /// Befehl, der gerade ferngesteuert ausgeführt wird.
     pub(crate) current: Option<String>,
+    /// Hier wurde "Trennen" gedrückt; es läuft nur noch der aktuelle Schritt zu Ende.
+    pub(crate) ending: bool,
 }
 
 /// Name und Version der App (Version kommt aus der Cargo.toml).
@@ -234,7 +238,9 @@ pub(crate) struct WingetApp {
     /// neugierigen Blicken / Bildschirmfreigabe).
     pub(crate) show_code: bool,
     pub(crate) allow_remote: bool,
-    /// `Some` = ein Haupt-PC steuert diesen PC -> Bedienung gesperrt.
+    /// Zuletzt gespeicherter Stand (`None` = noch nicht geladen, dann nie speichern).
+    pub(crate) saved_settings: Option<crate::settings::Settings>,
+    /// `Some` = ein Haupt-PC steuert diesen PC -> Hinweis mit "Trennen" oben.
     pub(crate) remote_session: Option<RemoteSession>,
 
     // --- Autostart mit Administratorrechten ---
@@ -355,6 +361,7 @@ impl Default for WingetApp {
             agent_status: AgentStatus::Off,
             show_code: false,
             allow_remote: true,
+            saved_settings: None,
             remote_session: None,
 
             autostart: None,
@@ -381,7 +388,10 @@ impl WingetApp {
         let mut app = Self::default();
         app.egui_ctx = Some(cc.egui_ctx.clone());
         app.app_icon = load_app_icon(&cc.egui_ctx);
-        app.start_agent();
+        app.load_settings();
+        if app.allow_remote {
+            app.start_agent();
+        }
         // Pakete und Updates gleich beim Start im Hintergrund zählen.
         app.start_background_scan();
         // Im Hintergrund nachsehen, ob der Autostart schon eingerichtet ist.
@@ -461,6 +471,16 @@ impl WingetApp {
         }
     }
 
+    /// Trennt den Haupt-PC, der diesen PC gerade steuert.
+    pub(crate) fn end_remote_session(&mut self) {
+        if let Some(session) = &mut self.remote_session {
+            session.ending = true;
+        }
+        if let Some(agent) = &self.agent {
+            agent.disconnect_session();
+        }
+    }
+
     pub(crate) fn set_remote_allowed(&mut self, allowed: bool) {
         self.allow_remote = allowed;
         if allowed {
@@ -512,13 +532,13 @@ impl WingetApp {
                     self.terminal_lines.push(pick(
                         lang,
                         format!(
-                            "🔒 {controller} ({}) hat sich verbunden und steuert jetzt diesen PC. \
-                             Die Bedienung ist gesperrt, bis die Verbindung getrennt wird.",
+                            "📡 {controller} ({}) hat sich verbunden und steuert jetzt diesen PC. \
+                             Trennen geht jederzeit oben im Hinweis.",
                             peer.ip()
                         ),
                         format!(
-                            "🔒 {controller} ({}) connected and is now controlling this PC. \
-                             Controls are locked until the connection is closed.",
+                            "📡 {controller} ({}) connected and is now controlling this PC. \
+                             You can disconnect at any time in the note at the top.",
                             peer.ip()
                         ),
                     ));
@@ -526,6 +546,7 @@ impl WingetApp {
                         controller,
                         ip: peer.ip(),
                         current: None,
+                        ending: false,
                     });
                     ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
                         egui::UserAttentionType::Informational,
@@ -537,11 +558,11 @@ impl WingetApp {
                         self.terminal_lines.push(pick(
                             lang,
                             format!(
-                                "🔓 Verbindung zu {} beendet: {reason} Die App ist wieder freigegeben.",
+                                "📡 Verbindung zu {} beendet: {reason}",
                                 session.controller
                             ),
                             format!(
-                                "🔓 Connection to {} closed: {reason} The app is unlocked again.",
+                                "📡 Connection to {} closed: {reason}",
                                 session.controller
                             ),
                         ));
@@ -575,7 +596,11 @@ impl WingetApp {
                         session.current = Some(description);
                     }
                 }
-                agent::AgentEvent::JobFinished { success } => {
+                agent::AgentEvent::JobFinished { success, changed } => {
+                    if changed {
+                        // Der Haupt-PC hat hier etwas geändert: Listen neu laden.
+                        self.start_background_scan();
+                    }
                     if let Some(session) = &mut self.remote_session {
                         session.current = None;
                     }

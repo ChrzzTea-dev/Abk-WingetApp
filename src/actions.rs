@@ -8,7 +8,7 @@ use crate::i18n::pick;
 use crate::parse::{parse_package_table, parse_upgrade_output, UpgradeItem, INSTALL_PAGE_SIZE, SEARCH_PAGE_SIZE};
 use crate::protocol;
 use crate::ui::Page;
-use crate::winget::{combine_output, winget};
+use crate::winget::{change_lock, combine_output, winget};
 
 impl WingetApp {
     pub(crate) fn run_list_upgrades(&mut self) {
@@ -88,6 +88,9 @@ impl WingetApp {
                 let display = format!("$ winget upgrade --id {id} -e");
                 let _ = tx.send(TerminalMsg::Started(display));
 
+                let _lock = change_lock(|| {
+                    let _ = tx.send(TerminalMsg::Info(wait_text(lang)));
+                });
                 let result = winget()
                     .args([
                         "upgrade",
@@ -441,6 +444,9 @@ impl WingetApp {
 
         let lang = self.language;
         std::thread::spawn(move || {
+            let _lock = change_lock(|| {
+                let _ = tx.send(TerminalMsg::Info(wait_text(lang)));
+            });
             let result = winget()
                 .args([
                     "install",
@@ -490,6 +496,9 @@ impl WingetApp {
 
         let lang = self.language;
         std::thread::spawn(move || {
+            let _lock = change_lock(|| {
+                let _ = tx.send(TerminalMsg::Info(wait_text(lang)));
+            });
             let result = winget()
                 .args([
                     "uninstall",
@@ -590,6 +599,7 @@ impl WingetApp {
                     self.current_activity = Some(activity_title(&line));
                     self.terminal_lines.push(line);
                 }
+                TerminalMsg::Info(line) => self.terminal_lines.push(line),
                 TerminalMsg::Progress { text, summary } => {
                     self.push_output_lines(&text);
                     // Mehrere Updates: jedes Paket ist eine eigene Aktivität.
@@ -634,6 +644,11 @@ impl WingetApp {
                 }
                 TerminalMsg::UpgradeList(items) => {
                     let mut items = items;
+                    // Schon gesetzte Häkchen behalten (die Liste kann sich im
+                    // Hintergrund aktualisieren).
+                    for item in &mut items {
+                        item.selected |= self.upgrade_items.iter().any(|old| old.selected && old.id == item.id);
+                    }
                     if self.pending_select_all {
                         for item in &mut items {
                             item.selected = true;
@@ -754,6 +769,16 @@ impl WingetApp {
             self.note("🎲 Neuer Verbindungscode erzeugt.", "🎲 New connection code generated.");
         }
     }
+}
+
+/// Hinweis, solange eine andere Änderung an diesem PC läuft.
+fn wait_text(lang: crate::i18n::Language) -> String {
+    pick(
+        lang,
+        "⏳ Wartet, bis der laufende Auftrag an diesem PC fertig ist ...",
+        "⏳ Waiting for the running job on this PC to finish ...",
+    )
+    .to_string()
 }
 
 /// Titel einer Aktivität aus der Startzeile ("$ winget install Git.Git" ->

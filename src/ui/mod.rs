@@ -93,6 +93,14 @@ impl Page {
 
 impl eframe::App for WingetApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.show(ctx);
+    }
+}
+
+impl WingetApp {
+    /// Zeichnet ein Bild der ganzen App (eigene Funktion, damit Tests sie ohne
+    /// Fenster aufrufen können).
+    fn show(&mut self, ctx: &egui::Context) {
         let mut p = Palette::new(self.dark_mode, self.accent_color).with_background(self.background);
         if self.background == theme::Background::Aero && self.animate_background {
             // Bewegtes Wasser: ca. 25 Bilder pro Sekunde.
@@ -106,30 +114,22 @@ impl eframe::App for WingetApp {
         self.poll_autostart(ctx);
         self.poll_update();
 
-        // Steuert gerade ein anderer PC diesen PC? Dann ist die Bedienung gesperrt.
-        let locked = self.remote_session.is_some();
-
         // Remote-Steuerung: Ereignisse verarbeiten, Meldungen in die Konsole.
         if self.remote.open {
             self.remote.open = false;
-            if !locked {
-                self.remote_tab = RemoteTab::Control;
-                self.page = Page::Remote;
-            }
+            self.remote_tab = RemoteTab::Control;
+            self.page = Page::Remote;
         }
-        let remote_visible = !locked && self.page == Page::Remote && self.remote_tab == RemoteTab::Control;
+        let remote_visible = self.page == Page::Remote && self.remote_tab == RemoteTab::Control;
         self.remote.tick(ctx, remote_visible);
         for line in self.remote.take_log() {
             self.terminal_lines.push(line);
         }
-        if locked {
-            ctx.request_repaint_after(Duration::from_millis(400));
-        }
         // "vor X Min." bei den Aktivitäten aktuell halten.
         ctx.request_repaint_after(Duration::from_secs(30));
 
-        self.sidebar(ctx, &p, locked);
-        self.console_panel(ctx, &p, locked);
+        self.sidebar(ctx, &p);
+        self.console_panel(ctx, &p);
 
         egui::CentralPanel::default()
             .frame(
@@ -143,7 +143,8 @@ impl eframe::App for WingetApp {
                     }),
             )
             .show(ctx, |ui| {
-                self.header(ui, &p, locked);
+                self.controlled_banner(ui, &p);
+                self.header(ui, &p);
                 ui.add_space(22.0);
                 egui::ScrollArea::vertical()
                     .id_source(("page", self.page as u8))
@@ -151,28 +152,24 @@ impl eframe::App for WingetApp {
                     .show(ui, |ui| {
                         // Platz für die Schatten der Karten.
                         ui.add_space(2.0);
-                        if locked {
-                            self.page_locked(ui, &p);
-                        } else {
-                            self.show_page(ui, &p);
-                        }
+                        self.show_page(ui, &p);
                         ui.add_space(16.0);
                     });
             });
 
         // Rückfrage "Konsole leeren?" - bleibt ein kleines Dialogfenster.
-        if !locked && self.show_confirm_clear {
+        if self.show_confirm_clear {
             self.confirm_clear_dialog(ctx, &p);
         }
+
+        self.save_settings_if_changed();
     }
 }
 
 impl WingetApp {
-    /// Wechselt die Seite (gesperrt, solange ein anderer PC diesen steuert).
+    /// Wechselt die Seite.
     pub(crate) fn go(&mut self, page: Page) {
-        if self.remote_session.is_none() {
-            self.page = page;
-        }
+        self.page = page;
     }
 
     /// Wechselt auf "Pakete" in den gewünschten Unterbereich.
@@ -197,7 +194,7 @@ impl WingetApp {
     // Seitenleiste
     // ------------------------------------------------------------------
 
-    fn sidebar(&mut self, ctx: &egui::Context, p: &Palette, locked: bool) {
+    fn sidebar(&mut self, ctx: &egui::Context, p: &Palette) {
         egui::SidePanel::left("nav")
             .resizable(false)
             .exact_width(250.0)
@@ -242,7 +239,7 @@ impl WingetApp {
                     (Page::Settings, self.t("Einstellungen", "Settings"), None),
                 ];
 
-                ui.add_enabled_ui(!locked, |ui| {
+                ui.scope(|ui| {
                     ui.spacing_mut().item_spacing.y = 6.0;
                     for (page, label, badge) in items {
                         if nav_item(ui, p, label, self.page == page, badge).clicked() {
@@ -258,7 +255,7 @@ impl WingetApp {
                         if self.busy.is_active() {
                             ui.spinner();
                             ui.label(RichText::new(self.t("Befehl läuft …", "Running …")).color(p.text_muted));
-                        } else if locked {
+                        } else if self.remote_session.is_some() {
                             dot(ui, p.warning);
                             ui.label(RichText::new(self.t("Ferngesteuert", "Remote-controlled")).color(p.text_muted));
                         } else {
@@ -271,11 +268,9 @@ impl WingetApp {
                     ui.painter()
                         .rect_filled(line.shrink2(egui::vec2(10.0, 0.0)), 0.0, p.border);
                     ui.add_space(10.0);
-                    ui.add_enabled_ui(!locked, |ui| {
-                        if nav_item(ui, p, self.t("Hilfe", "Help"), self.page == Page::Help, None).clicked() {
-                            self.go(Page::Help);
-                        }
-                    });
+                    if nav_item(ui, p, self.t("Hilfe", "Help"), self.page == Page::Help, None).clicked() {
+                        self.go(Page::Help);
+                    }
                 });
             });
     }
@@ -284,15 +279,8 @@ impl WingetApp {
     // Kopfzeile: großer Seitentitel links, Suche und Design-Umschalter rechts
     // ------------------------------------------------------------------
 
-    fn header(&mut self, ui: &mut egui::Ui, p: &Palette, locked: bool) {
-        let (title, subtitle) = if locked {
-            (
-                self.t("Ferngesteuert", "Remote-controlled"),
-                self.t("Bedienung gesperrt", "Controls locked"),
-            )
-        } else {
-            self.page.title(self)
-        };
+    fn header(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let (title, subtitle) = self.page.title(self);
         let search_hint = self.t("Pakete suchen …", "Search packages …");
         let theme_hint = if self.dark_mode {
             self.t("Helles Design", "Light theme")
@@ -315,7 +303,7 @@ impl WingetApp {
         // Update-Hinweis und Untertitel bleiben links davon und brechen um,
         // statt unter die Suche zu laufen.
         let search_w = 260.0;
-        let right_w = if locked { 56.0 } else { search_w + 44.0 + 32.0 };
+        let right_w = search_w + 44.0 + 32.0;
         let left_w = (ui.available_width() - right_w).max(200.0);
 
         ui.horizontal_top(|ui| {
@@ -346,9 +334,6 @@ impl WingetApp {
                 ui.add_space(2.0);
                 if theme_toggle(ui, p, self.dark_mode).on_hover_text(theme_hint).clicked() {
                     toggle_theme = true;
-                }
-                if locked {
-                    return;
                 }
                 ui.add_space(4.0);
                 if text_field(ui, &mut self.header_search, search_hint, search_w) {
@@ -412,4 +397,66 @@ fn theme_toggle(ui: &mut egui::Ui, p: &Palette, dark: bool) -> egui::Response {
         }
     }
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SIZE: egui::Vec2 = egui::vec2(1360.0, 880.0);
+
+    fn frame(app: &mut WingetApp, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<egui::epaint::ClippedShape> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SIZE)),
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| app.show(ctx)).shapes
+    }
+
+    /// Mitte des ersten gezeichneten Textes mit genau diesem Inhalt.
+    fn find_text(shapes: &[egui::epaint::ClippedShape], text: &str) -> Option<egui::Pos2> {
+        fn visit(shape: &egui::Shape, text: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect().center()),
+                egui::Shape::Vec(list) => list.iter().find_map(|s| visit(s, text)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|s| visit(&s.shape, text))
+    }
+
+    fn click(app: &mut WingetApp, ctx: &egui::Context, text: &str) {
+        let shapes = frame(app, ctx, vec![]);
+        let pos = find_text(&shapes, text).unwrap_or_else(|| panic!("\"{text}\" ist nicht zu sehen"));
+        frame(app, ctx, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let event = egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            frame(app, ctx, vec![event]);
+        }
+    }
+
+    #[test]
+    fn controlled_pc_stays_usable_and_can_disconnect() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut app = WingetApp::default();
+        app.remote_session = Some(crate::app::RemoteSession {
+            controller: "HAUPT-PC".into(),
+            ip: "10.0.0.1".parse().unwrap(),
+            current: None,
+            ending: false,
+        });
+        frame(&mut app, &ctx, vec![]);
+
+        click(&mut app, &ctx, "Einstellungen");
+        assert!(app.page == Page::Settings, "Seiten sind nicht mehr gesperrt");
+        click(&mut app, &ctx, "Trennen");
+        assert!(app.remote_session.as_ref().unwrap().ending);
+    }
 }

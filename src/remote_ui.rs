@@ -14,7 +14,7 @@
 //! mit Gerätename und Version. Die Treffer erscheinen als Liste mit
 //! "Verbinden"-Knopf; eine IP von Hand einzutippen ist nicht mehr nötig.
 //!
-//! **Bereits verbunden**: Jeder PC, mit dem erfolgreich verbunden wurde, wird
+//! **Meine PCs**: Jeder PC, mit dem erfolgreich verbunden wurde, wird
 //! (Name, IPv4, MAC, Zeitpunkt) in einer eigenen Liste gemerkt und in einer
 //! kleinen Datei im Profil-Ordner gespeichert. So sieht man auch nach einem
 //! Neustart, mit wem man schon verbunden war - mit Verbinden-Knopf. Der
@@ -265,7 +265,7 @@ fn looks_like_mac(token: &str) -> bool {
 
 /// Platzhalter, wenn keine MAC-Adresse ermittelt werden konnte.
 const NO_MAC: &str = "–";
-/// So viele PCs merkt sich die Liste "Bereits verbunden" höchstens.
+/// So viele PCs merkt sich die Liste "Meine PCs" höchstens.
 const MAX_KNOWN_PCS: usize = 50;
 
 /// Ein PC, mit dem schon einmal erfolgreich verbunden wurde.
@@ -285,6 +285,73 @@ pub struct KnownPc {
     /// der ersten verschlüsselten Verbindung (Pinning). Nicht geheim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
+    /// Selbst vergebener Name (nur hier auf dem Haupt-PC sichtbar).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    /// Favoriten stehen in der Liste ganz oben.
+    #[serde(default)]
+    pub favorite: bool,
+    #[serde(default)]
+    pub priority: Priority,
+}
+
+/// Wie wichtig ist ein PC? (Reihenfolge = Reihenfolge in der Liste)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Priority {
+    High,
+    #[default]
+    Normal,
+    Low,
+}
+
+impl Priority {
+    fn label(self, en: bool) -> &'static str {
+        match (self, en) {
+            (Priority::High, true) => "Important",
+            (Priority::High, false) => "Wichtig",
+            (Priority::Normal, _) => "Normal",
+            (Priority::Low, true) => "Less important",
+            (Priority::Low, false) => "Nicht so wichtig",
+        }
+    }
+}
+
+/// So lang darf ein selbst vergebener Name höchstens sein.
+const MAX_ALIAS_CHARS: usize = 40;
+
+impl KnownPc {
+    /// Eigener Name, sonst der Rechnername.
+    fn display_name(&self) -> &str {
+        self.alias.as_deref().unwrap_or(&self.hostname)
+    }
+
+    /// Leer oder gleich dem Rechnernamen = kein eigener Name.
+    fn set_alias(&mut self, text: &str) {
+        let text = text.trim();
+        self.alias = (!text.is_empty() && text != self.hostname).then(|| text.to_string());
+    }
+
+    /// Hat der Benutzer hier selbst etwas eingestellt?
+    fn is_customized(&self) -> bool {
+        self.favorite || self.alias.is_some() || self.priority != Priority::Normal
+    }
+}
+
+/// Was der Dialog "PC bearbeiten" gerade bearbeitet.
+struct PcEdit {
+    hostname: String,
+    mac: String,
+    alias: String,
+    priority: Priority,
+    confirm_remove: bool,
+}
+
+/// Reihenfolge in "Meine PCs": Favoriten, dann Wichtigkeit, dann zuletzt verbunden.
+fn display_order(list: &[KnownPc]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..list.len()).collect();
+    order.sort_by_key(|&i| (!list[i].favorite, list[i].priority, std::cmp::Reverse(list[i].last_connected)));
+    order
 }
 
 fn now_secs() -> u64 {
@@ -332,10 +399,17 @@ fn upsert_known(list: &mut Vec<KnownPc>, hostname: &str, ip: &str, mac: &str, no
             last_connected: now,
             code: None,
             fingerprint: None,
+            alias: None,
+            favorite: false,
+            priority: Priority::Normal,
         });
     }
     list.sort_by(|a, b| b.last_connected.cmp(&a.last_connected));
-    list.truncate(MAX_KNOWN_PCS);
+    // Liste voll: den ältesten PC vergessen, an dem nichts eingestellt wurde.
+    while list.len() > MAX_KNOWN_PCS {
+        let drop = list.iter().skip(1).rposition(|k| !k.is_customized());
+        list.remove(drop.map_or(list.len() - 1, |i| i + 1));
+    }
 }
 
 /// Speicherort der Liste: `%APPDATA%\WingetApp\bekannte-pcs.json` (Windows),
@@ -357,7 +431,7 @@ struct Attempt {
     code: String,
     /// `Some(Name)`, wenn der gespeicherte Code dieses PCs benutzt wurde.
     saved_for: Option<String>,
-    /// Eintrag in "Bereits verbunden", gegen dessen Fingerabdruck geprüft wird.
+    /// Eintrag in "Meine PCs", gegen dessen Fingerabdruck geprüft wird.
     known: Option<usize>,
 }
 
@@ -392,7 +466,7 @@ fn upgrade_sealed_codes(list: &mut [KnownPc]) -> bool {
 
 /// Hinweis: Das Zertifikat eines bekannten PCs hat sich geändert.
 struct CertAlert {
-    /// Index in "Bereits verbunden".
+    /// Index in "Meine PCs".
     known: usize,
     hostname: String,
     old: String,
@@ -400,11 +474,8 @@ struct CertAlert {
 }
 
 fn save_known(path: &Path, list: &[KnownPc]) -> io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
     let text = serde_json::to_string_pretty(list).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    std::fs::write(path, text)
+    crate::settings::write_atomic(path, &text)
 }
 
 /// Im Leerlauf wird in diesem Abstand ein Ping geschickt. Das hält die
@@ -428,7 +499,7 @@ enum UiEvent {
         agent_version: String,
         /// Adminrechte auf dem Ziel-PC (`None` = ältere Version, unbekannt).
         admin: Option<bool>,
-        /// Gegenstelle der Verbindung (für die Liste "Bereits verbunden").
+        /// Gegenstelle der Verbindung (für die Liste "Meine PCs").
         peer_ip: Option<IpAddr>,
         /// MAC-Adresse der Gegenstelle ("–", wenn nicht ermittelbar).
         mac: String,
@@ -531,6 +602,8 @@ pub struct RemotePanel {
     link: Option<Link>,
     /// Offene Warnung "Zertifikat geändert".
     cert_alert: Option<CertAlert>,
+    /// Offener Dialog "PC bearbeiten".
+    editing: Option<PcEdit>,
     tx: Sender<UiEvent>,
     rx: Receiver<UiEvent>,
     conn_id: u64,
@@ -589,6 +662,7 @@ impl Default for RemotePanel {
             state: ConnState::Disconnected,
             link: None,
             cert_alert: None,
+            editing: None,
             tx,
             rx,
             conn_id: 0,
@@ -871,9 +945,17 @@ impl RemotePanel {
     /// Name des Ziel-PCs, solange eine Verbindung besteht.
     pub fn connected_to(&self) -> Option<&str> {
         match &self.state {
-            ConnState::Connected { hostname, .. } => Some(hostname),
+            ConnState::Connected { hostname, .. } => Some(self.name_of(hostname)),
             _ => None,
         }
+    }
+
+    /// Eigener Name zu einem Rechnernamen, falls vergeben.
+    fn name_of<'a>(&'a self, hostname: &'a str) -> &'a str {
+        self.known
+            .iter()
+            .find(|k| k.hostname.eq_ignore_ascii_case(hostname))
+            .map_or(hostname, KnownPc::display_name)
     }
 
     /// Anzahl der zuletzt gefundenen, verbindbaren PCs im Netzwerk (für die
@@ -906,14 +988,14 @@ impl RemotePanel {
     // Verbindung
     // ------------------------------------------------------------------
 
-    /// Eintrag in "Bereits verbunden" zu diesem PC (gleiche MAC oder Name).
+    /// Eintrag in "Meine PCs" zu diesem PC (gleiche MAC oder Name).
     fn known_for(&self, hostname: &str, mac: &str) -> Option<usize> {
         self.known
             .iter()
             .position(|k| is_same_pc(&k.hostname, &k.mac, hostname, mac))
     }
 
-    /// Eintrag in "Bereits verbunden" mit dieser IP-Adresse.
+    /// Eintrag in "Meine PCs" mit dieser IP-Adresse.
     fn known_by_ip(&self, ip: &str) -> Option<usize> {
         let ip = ip.trim();
         let ip = ip.strip_suffix(&format!(":{DEFAULT_AGENT_PORT}")).unwrap_or(ip);
@@ -986,7 +1068,7 @@ impl RemotePanel {
 
         std::thread::spawn(move || match handshake(&addr, &password, pinned.as_deref()) {
             Ok(session) => {
-                // Für die Liste "Bereits verbunden": Gegenstelle und MAC (aus
+                // Für die Liste "Meine PCs": Gegenstelle und MAC (aus
                 // der ARP-Tabelle, die durch die Verbindung gerade gefüllt ist).
                 let peer_ip = session.raw.peer_addr().ok().map(|a| a.ip());
                 let mac = match peer_ip {
@@ -1510,7 +1592,12 @@ impl RemotePanel {
                         job.raw.push(text.clone());
                     }
                     if !text.trim().is_empty() {
-                        self.log(LogKind::Raw, text);
+                        let kind = if text.starts_with(WAIT_PREFIX) {
+                            LogKind::Info
+                        } else {
+                            LogKind::Raw
+                        };
+                        self.log(kind, text);
                     }
                 }
             }
@@ -1709,14 +1796,14 @@ impl RemotePanel {
             if let Err(e) = save_known(&path, &self.known) {
                 self.log(
                     LogKind::Warning,
-                    format!("⚠ Die Liste \"Bereits verbunden\" konnte nicht gespeichert werden: {e}"),
+                    format!("⚠ Die Liste \"Meine PCs\" konnte nicht gespeichert werden: {e}"),
                 );
             }
         }
     }
 
     /// Zeigt ein gefundener PC ein anderes Zertifikat als gespeichert?
-    /// Liefert dann (Eintrag in "Bereits verbunden", neuer Fingerabdruck).
+    /// Liefert dann (Eintrag in "Meine PCs", neuer Fingerabdruck).
     fn changed_cert(&self, pc: &DiscoveredPc) -> Option<(usize, String)> {
         let i = self.known_for(&pc.hostname, &pc.mac)?;
         let old = self.known[i].fingerprint.as_deref()?;
@@ -1774,9 +1861,11 @@ impl RemotePanel {
                 Tab::Uninstall => self.uninstall_card(ui, p, en),
             }
         } else {
-            self.discovery_cards(ui, p, en);
+            self.known_card(ui, p, en);
+            self.discovery_card(ui, p, en);
         }
 
+        self.edit_dialog(ui.ctx(), p, en);
         self.confirm_uninstall_dialog(ui.ctx(), p, en);
     }
 
@@ -1893,6 +1982,7 @@ impl RemotePanel {
                             hostname,
                             agent_version,
                         } => {
+                            let hostname = self.name_of(hostname);
                             let text = if en {
                                 format!("Connected to {hostname}")
                             } else {
@@ -1910,6 +2000,7 @@ impl RemotePanel {
                 agent_version,
             } = &self.state
             {
+                let hostname = self.name_of(hostname);
                 ui.horizontal(|ui| {
                     muted(
                         ui,
@@ -2037,13 +2128,267 @@ impl RemotePanel {
         }
     }
 
-    /// Gefundene PCs im Netzwerk und PCs, mit denen schon verbunden wurde.
-    fn discovery_cards(&mut self, ui: &mut egui::Ui, p: &Palette, en: bool) {
+    /// "Meine PCs": alle PCs, mit denen schon verbunden wurde - mit eigenem
+    /// Namen, Favoriten-Stern und Wichtigkeit.
+    fn known_card(&mut self, ui: &mut egui::Ui, p: &Palette, en: bool) {
+        if self.known.is_empty() {
+            return;
+        }
+        let is_disconnected = matches!(self.state, ConnState::Disconnected);
+        let mut connect_target: Option<(String, usize)> = None;
+        let mut toggle_favorite: Option<usize> = None;
+        let mut edit: Option<usize> = None;
+        let now = now_secs();
+
+        card(ui, p, |ui| {
+            ui.horizontal(|ui| {
+                ui.set_min_height(30.0);
+                card_title(ui, p, if en { "My PCs" } else { "Meine PCs" });
+            });
+            ui.add_space(6.0);
+            // Bei schmalem Fenster fällt "Zuletzt verbunden" weg (0 = ausgeblendet).
+            let narrow = ui.available_width() < 860.0;
+            let w = col_widths(
+                ui.available_width(),
+                &[1.0, 150.0, if narrow { 0.0 } else { 140.0 }, 145.0, 225.0],
+            );
+            header_row(
+                ui,
+                p,
+                &w,
+                &[
+                    if en { "Device" } else { "Gerät" },
+                    if en { "IPv4 address" } else { "IPv4-Adresse" },
+                    if en { "Last connected" } else { "Zuletzt verbunden" },
+                    if en { "Importance" } else { "Wichtigkeit" },
+                    "",
+                ],
+            );
+            for i in display_order(&self.known) {
+                let k = &self.known[i];
+                // Ist der PC gerade im Netzwerk (und unter welcher IP)?
+                let live_ip = self
+                    .scan_results
+                    .iter()
+                    .find(|pc| pc.compatible && is_same_pc(&k.hostname, &k.mac, &pc.hostname, &pc.mac))
+                    .map(|pc| pc.ip.to_string());
+                let shown_ip = live_ip.clone().unwrap_or_else(|| k.ip.clone());
+                hline(ui, p);
+                ui.push_id(("known", &k.hostname, &k.mac), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = GAP;
+                        cell(ui, w[0], ROW_H, |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if star(ui, p, k.favorite)
+                                .on_hover_text(match (k.favorite, en) {
+                                    (true, true) => "Remove from favorites",
+                                    (true, false) => "Aus den Favoriten entfernen",
+                                    (false, true) => "Add to favorites (shown at the top)",
+                                    (false, false) => "Zu den Favoriten (stehen ganz oben)",
+                                })
+                                .clicked()
+                            {
+                                toggle_favorite = Some(i);
+                            }
+                            dot(ui, if live_ip.is_some() { p.success } else { p.text_faint });
+                            ui.add(egui::Label::new(RichText::new(k.display_name()).color(p.text).strong()).truncate())
+                                .on_hover_text(format!(
+                                    "{} - {}",
+                                    k.hostname,
+                                    if live_ip.is_some() { "online" } else { "offline" },
+                                ));
+                        });
+                        cell(ui, w[1], ROW_H, |ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(&shown_ip).monospace().color(p.text_muted)).truncate(),
+                            );
+                        });
+                        cell(ui, w[2], ROW_H, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format_ago(now.saturating_sub(k.last_connected))).color(p.text_faint),
+                                )
+                                .truncate(),
+                            );
+                        });
+                        cell(ui, w[3], ROW_H, |ui| match k.priority {
+                            Priority::High => {
+                                pill(ui, p.danger, k.priority.label(en));
+                            }
+                            Priority::Normal => {
+                                ui.add(egui::Label::new(RichText::new(k.priority.label(en)).color(p.text_muted)).truncate());
+                            }
+                            Priority::Low => {
+                                ui.add(egui::Label::new(RichText::new(k.priority.label(en)).color(p.text_faint)).truncate());
+                            }
+                        });
+                        cell_right(ui, w[4], ROW_H, |ui| {
+                            if ui
+                                .add_enabled(
+                                    is_disconnected && shown_ip != NO_MAC && self.has_code(Some(i)),
+                                    primary_button(p, if en { "Connect" } else { "Verbinden" }),
+                                )
+                                .on_disabled_hover_text(if en {
+                                    "Enter the target PC's current connection code above."
+                                } else {
+                                    "Bitte oben den aktuellen Verbindungscode des Ziel-PCs eintragen."
+                                })
+                                .clicked()
+                            {
+                                connect_target = Some((shown_ip.clone(), i));
+                            }
+                            if ui
+                                .add(secondary_button(p, if en { "Edit" } else { "Bearbeiten" }))
+                                .clicked()
+                            {
+                                edit = Some(i);
+                            }
+                        });
+                    });
+                });
+            }
+        });
+        ui.add_space(16.0);
+
+        if let Some(i) = toggle_favorite {
+            self.known[i].favorite = !self.known[i].favorite;
+            self.persist_known();
+        }
+        if let Some(i) = edit {
+            let k = &self.known[i];
+            self.editing = Some(PcEdit {
+                hostname: k.hostname.clone(),
+                mac: k.mac.clone(),
+                alias: k.alias.clone().unwrap_or_default(),
+                priority: k.priority,
+                confirm_remove: false,
+            });
+        }
+        if let Some((addr, i)) = connect_target {
+            self.address = addr;
+            self.connect_known(Some(i));
+        }
+    }
+
+    /// Dialog "PC bearbeiten": Name, Wichtigkeit, gespeicherte Daten, Entfernen.
+    fn edit_dialog(&mut self, ctx: &egui::Context, p: &Palette, en: bool) {
+        let Some(mut edit) = self.editing.take() else { return };
+        let Some(i) = self.known_for(&edit.hostname, &edit.mac) else { return };
+        let k = &self.known[i];
+        let (mut save, mut cancel, mut remove) = (false, ctx.input(|i| i.key_pressed(egui::Key::Escape)), false);
+        egui::Window::new("remote_edit_pc")
+            .id(egui::Id::new("remote_edit_pc"))
+            .title_bar(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.set_width(440.0);
+                ui.label(
+                    RichText::new(if en { "Edit PC" } else { "PC bearbeiten" })
+                        .font(semibold(18.0))
+                        .color(p.text),
+                );
+                ui.add_space(10.0);
+                faint(ui, p, if en { "Your name for this PC" } else { "Eigener Name" });
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut edit.alias)
+                        .hint_text(&k.hostname)
+                        .char_limit(MAX_ALIAS_CHARS)
+                        .desired_width(f32::INFINITY)
+                        .margin(egui::Margin::symmetric(12.0, 9.0)),
+                );
+                save |= field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.add_space(10.0);
+                faint(ui, p, if en { "Importance" } else { "Wichtigkeit" });
+                let options = [Priority::High, Priority::Normal, Priority::Low].map(|x| (x, x.label(en)));
+                segmented(ui, p, &mut edit.priority, &options);
+                ui.add_space(12.0);
+                egui::Grid::new("remote_edit_info")
+                    .num_columns(2)
+                    .spacing([16.0, 6.0])
+                    .show(ui, |ui| {
+                        let none = "–".to_string();
+                        let rows = [
+                            (if en { "Device name" } else { "Gerätename" }, k.hostname.clone(), None),
+                            (if en { "MAC address" } else { "MAC-Adresse" }, k.mac.clone(), None),
+                            (
+                                if en { "Connection code" } else { "Verbindungscode" },
+                                match (k.code.is_some(), en) {
+                                    (true, true) => "saved (encrypted)".into(),
+                                    (true, false) => "gespeichert (verschlüsselt)".into(),
+                                    _ => none.clone(),
+                                },
+                                None,
+                            ),
+                            (
+                                if en { "Certificate" } else { "Zertifikat" },
+                                k.fingerprint.as_deref().map_or(none, tls::short_fingerprint),
+                                k.fingerprint.as_deref().map(str::to_uppercase),
+                            ),
+                        ];
+                        for (label, value, hover) in rows {
+                            ui.label(RichText::new(label).color(p.text_muted));
+                            let r = ui.label(RichText::new(value).color(p.text));
+                            if let Some(hover) = hover {
+                                r.on_hover_text(hover);
+                            }
+                            ui.end_row();
+                        }
+                    });
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    save |= ui
+                        .add(primary_button(p, if en { "Save" } else { "Speichern" }))
+                        .clicked();
+                    cancel |= ui
+                        .add(secondary_button(p, if en { "Cancel" } else { "Abbrechen" }))
+                        .clicked();
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let label = match (edit.confirm_remove, en) {
+                            (true, true) => "Really remove?",
+                            (true, false) => "Wirklich entfernen?",
+                            (false, true) => "Remove",
+                            (false, false) => "Entfernen",
+                        };
+                        if ui
+                            .add(danger_button(p, label))
+                            .on_hover_text(if en {
+                                "Removes the PC from the list, including its saved code and certificate."
+                            } else {
+                                "Entfernt den PC aus der Liste, samt gespeichertem Code und Zertifikat."
+                            })
+                            .clicked()
+                        {
+                            remove = edit.confirm_remove;
+                            edit.confirm_remove = true;
+                        }
+                    });
+                });
+            });
+
+        if remove {
+            self.known.remove(i);
+            // Indizes haben sich verschoben.
+            self.cert_alert = None;
+            self.persist_known();
+        } else if cancel {
+            // Nichts übernehmen.
+        } else if save {
+            self.known[i].set_alias(&edit.alias);
+            self.known[i].priority = edit.priority;
+            self.persist_known();
+        } else {
+            self.editing = Some(edit);
+        }
+    }
+
+    /// Gefundene PCs im Netzwerk.
+    fn discovery_card(&mut self, ui: &mut egui::Ui, p: &Palette, en: bool) {
         let is_disconnected = matches!(self.state, ConnState::Disconnected);
         let scanning = self.scanning;
         let mut rescan = false;
         let mut connect_target: Option<(String, Option<usize>)> = None;
-        let mut forget: Option<usize> = None;
         let mut show_alert: Option<(usize, String)> = None;
 
         // ---------------- PCs im Netzwerk ----------------
@@ -2135,7 +2480,15 @@ impl RemotePanel {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = GAP;
                         cell(ui, w[0], ROW_H, |ui| {
-                            ui.add(egui::Label::new(RichText::new(&pc.hostname).color(p.text).strong()).truncate());
+                            // Eigenen Namen nur zeigen, wenn das Zertifikat passt - den
+                            // Rechnernamen könnte auch ein fremder PC melden.
+                            let name = self
+                                .known_for(&pc.hostname, &pc.mac)
+                                .map(|i| &self.known[i])
+                                .filter(|k| k.fingerprint.is_some() && k.fingerprint == pc.fingerprint)
+                                .map_or(pc.hostname.as_str(), KnownPc::display_name);
+                            ui.add(egui::Label::new(RichText::new(name).color(p.text).strong()).truncate())
+                                .on_hover_text(&pc.hostname);
                         });
                         cell(ui, w[1], ROW_H, |ui| {
                             ui.add(egui::Label::new(RichText::new(pc.ip.to_string()).monospace().color(p.text_muted)).truncate());
@@ -2194,156 +2547,11 @@ impl RemotePanel {
             }
         });
 
-        // ---------------- Bereits verbunden ----------------
-        if !self.known.is_empty() {
-            ui.add_space(16.0);
-            // Welche bekannten PCs sind gerade im Netzwerk (und unter welcher IP)?
-            let online: Vec<Option<String>> = self
-                .known
-                .iter()
-                .map(|k| {
-                    self.scan_results
-                        .iter()
-                        .find(|pc| pc.compatible && is_same_pc(&k.hostname, &k.mac, &pc.hostname, &pc.mac))
-                        .map(|pc| pc.ip.to_string())
-                })
-                .collect();
-            let now = now_secs();
-            card(ui, p, |ui| {
-                ui.horizontal(|ui| {
-                    ui.set_min_height(30.0);
-                    card_title(
-                        ui,
-                        p,
-                        if en {
-                            "Previously connected"
-                        } else {
-                            "Bereits verbunden"
-                        },
-                    );
-                });
-                ui.add_space(6.0);
-                // Bei schmalem Fenster fällt "Zuletzt verbunden" weg (0 = ausgeblendet).
-                let narrow = ui.available_width() < 860.0;
-                let w = col_widths(
-                    ui.available_width(),
-                    &[1.0, 150.0, if narrow { 0.0 } else { 140.0 }, 175.0, 235.0],
-                );
-                header_row(
-                    ui,
-                    p,
-                    &w,
-                    &[
-                        if en { "Device" } else { "Gerät" },
-                        if en { "IPv4 address" } else { "IPv4-Adresse" },
-                        if en { "Last connected" } else { "Zuletzt verbunden" },
-                        if en { "Saved" } else { "Gespeichert" },
-                        "",
-                    ],
-                );
-                for (i, k) in self.known.iter().enumerate() {
-                    hline(ui, p);
-                    let live_ip = online[i].clone();
-                    let shown_ip = live_ip.clone().unwrap_or_else(|| k.ip.clone());
-                    ui.push_id(("known", i), |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = GAP;
-                            cell(ui, w[0], ROW_H, |ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                dot(ui, if live_ip.is_some() { p.success } else { p.text_faint });
-                                ui.add(egui::Label::new(RichText::new(&k.hostname).color(p.text).strong()).truncate())
-                                    .on_hover_text(format!(
-                                        "{}\nMAC: {}",
-                                        if live_ip.is_some() { "online" } else { "offline" },
-                                        k.mac
-                                    ));
-                            });
-                            cell(ui, w[1], ROW_H, |ui| {
-                                ui.add(
-                                    egui::Label::new(RichText::new(&shown_ip).monospace().color(p.text_muted))
-                                        .truncate(),
-                                );
-                            });
-                            cell(ui, w[2], ROW_H, |ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(format_ago(now.saturating_sub(k.last_connected)))
-                                            .color(p.text_faint),
-                                    )
-                                    .truncate(),
-                                );
-                            });
-                            cell(ui, w[3], ROW_H, |ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                if k.code.is_some() {
-                                    pill(ui, p.success, "Code").on_hover_text(if en {
-                                        "The code is stored encrypted - connecting needs no input."
-                                    } else {
-                                        "Der Code ist verschlüsselt gespeichert - Verbinden geht ohne Eingabe."
-                                    });
-                                }
-                                if let Some(fp) = &k.fingerprint {
-                                    pill(ui, p.accent, if en { "Certificate" } else { "Zertifikat" }).on_hover_text(
-                                        format!(
-                                            "{}\n{}",
-                                            if en {
-                                                "Saved certificate fingerprint:"
-                                            } else {
-                                                "Gespeicherter Fingerabdruck des Zertifikats:"
-                                            },
-                                            fp.to_uppercase()
-                                        ),
-                                    );
-                                }
-                                if k.code.is_none() && k.fingerprint.is_none() {
-                                    ui.label(RichText::new("–").color(p.text_faint));
-                                }
-                            });
-                            cell_right(ui, w[4], ROW_H, |ui| {
-                                if link_button(ui, p, if en { "Remove" } else { "Entfernen" })
-                                    .on_hover_text(if en {
-                                        "Remove from the list (the saved code is deleted too)."
-                                    } else {
-                                        "Aus der Liste entfernen (auch der gespeicherte Code wird gelöscht)."
-                                    })
-                                    .clicked()
-                                {
-                                    forget = Some(i);
-                                }
-                                if ui
-                                    .add_enabled(
-                                        is_disconnected && shown_ip != NO_MAC && self.has_code(Some(i)),
-                                        primary_button(p, if en { "Connect" } else { "Verbinden" }),
-                                    )
-                                    .on_disabled_hover_text(if en {
-                                        "Enter the target PC's current connection code above."
-                                    } else {
-                                        "Bitte oben den aktuellen Verbindungscode des Ziel-PCs eintragen."
-                                    })
-                                    .clicked()
-                                {
-                                    connect_target = Some((shown_ip.clone(), Some(i)));
-                                }
-                            });
-                        });
-                    });
-                }
-            });
-        }
-
         if rescan {
             self.start_scan(false);
         }
         if let Some((i, new_fp)) = show_alert {
             self.raise_cert_alert(i, new_fp);
-        }
-        if let Some(i) = forget {
-            if i < self.known.len() {
-                self.known.remove(i);
-                // Indizes haben sich verschoben.
-                self.cert_alert = None;
-                self.persist_known();
-            }
         }
         if let Some((addr, known)) = connect_target {
             self.address = addr;
@@ -2460,7 +2668,7 @@ impl RemotePanel {
                 return;
             }
 
-            let w = col_widths(ui.available_width(), &[28.0, 1.0, 0.8, 120.0, 120.0]);
+            let w = col_widths(ui.available_width(), &[28.0, 1.0, 0.7, 150.0, 150.0]);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = GAP;
                 cell(ui, w[0], 26.0, |ui| {
@@ -2494,10 +2702,13 @@ impl RemotePanel {
                             ui.add(egui::Label::new(RichText::new(&item.id).small().color(p.text_faint)).truncate());
                         });
                         cell(ui, w[3], 40.0, |ui| {
-                            ui.label(RichText::new(&item.installed_version).color(p.text_muted));
+                            ui.add(egui::Label::new(RichText::new(&item.installed_version).color(p.text_muted)).truncate());
                         });
                         cell(ui, w[4], 40.0, |ui| {
-                            ui.label(RichText::new(&item.available_version).color(p.success).strong());
+                            ui.add(
+                                egui::Label::new(RichText::new(&item.available_version).color(p.success).strong())
+                                    .truncate(),
+                            );
                         });
                     });
                 });
@@ -3164,6 +3375,9 @@ mod tests {
                 last_connected: 0,
                 code: None,
                 fingerprint: Some("ab".repeat(32)),
+                alias: None,
+                favorite: false,
+                priority: Priority::Normal,
             }],
             ..RemotePanel::default()
         };
@@ -3198,6 +3412,9 @@ mod tests {
             last_connected: 0,
             code: Some(legacy.clone()),
             fingerprint: None,
+            alias: None,
+            favorite: false,
+            priority: Priority::Normal,
         }];
         assert!(upgrade_sealed_codes(&mut list));
         let now = list[0].code.clone().unwrap();
@@ -3247,6 +3464,41 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].mac, "AA:BB:CC:00:11:22");
         assert_eq!(list[0].last_connected, 400);
+    }
+
+    #[test]
+    fn names_and_favorites_are_kept_and_sorted() {
+        let mut list = Vec::new();
+        for (i, name) in ["ALT", "WICHTIG", "FAVORIT", "NEU"].iter().enumerate() {
+            upsert_known(&mut list, name, "10.0.0.1", NO_MAC, i as u64);
+        }
+        let at = |list: &[KnownPc], n: &str| list.iter().position(|k| k.hostname == n).unwrap();
+        let (w, f) = (at(&list, "WICHTIG"), at(&list, "FAVORIT"));
+        list[w].priority = Priority::High;
+        list[f].favorite = true;
+        list[f].set_alias("  Empfang  ");
+        let order: Vec<&str> = display_order(&list).into_iter().map(|i| list[i].display_name()).collect();
+        assert_eq!(order, ["Empfang", "WICHTIG", "NEU", "ALT"]);
+
+        // Erneutes Verbinden behält alles; eine volle Liste wirft nur PCs ohne
+        // eigene Einstellungen hinaus.
+        upsert_known(&mut list, "FAVORIT", "10.0.0.9", NO_MAC, 50);
+        for i in 0..MAX_KNOWN_PCS {
+            upsert_known(&mut list, &format!("PC{i}"), "10.0.0.2", NO_MAC, 100 + i as u64);
+        }
+        assert_eq!(list.len(), MAX_KNOWN_PCS);
+        let f = at(&list, "FAVORIT");
+        assert!(list[f].favorite && list[f].display_name() == "Empfang");
+        assert!(list.iter().any(|k| k.hostname == "WICHTIG"));
+        assert!(!list.iter().any(|k| k.hostname == "ALT"));
+
+        list[f].set_alias(" ");
+        assert_eq!(list[f].display_name(), "FAVORIT");
+
+        // Datei aus 0.7.0 ohne die neuen Felder.
+        let old: KnownPc =
+            serde_json::from_str(r#"{"hostname":"X","ip":"1.2.3.4","mac":"-","last_connected":1}"#).unwrap();
+        assert!(!old.is_customized());
     }
 
     #[test]

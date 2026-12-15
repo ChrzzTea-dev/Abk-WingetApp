@@ -11,7 +11,7 @@ const CONSOLE_TEXT: Color32 = Color32::from_rgb(226, 228, 245);
 const CONSOLE_MUTED: Color32 = Color32::from_rgb(150, 154, 190);
 
 impl WingetApp {
-    pub(super) fn console_panel(&mut self, ctx: &egui::Context, p: &Palette, locked: bool) {
+    pub(super) fn console_panel(&mut self, ctx: &egui::Context, p: &Palette) {
         let mut ask_clear = false;
         let mut toggle = false;
         let live = self.busy.is_active();
@@ -90,7 +90,7 @@ impl WingetApp {
                                 toggle = true;
                             }
                             if self.console_open {
-                                let can_clear = !locked && !self.busy.is_active();
+                                let can_clear = !self.busy.is_active();
                                 if ui
                                     .add_enabled(
                                         can_clear,

@@ -429,3 +429,33 @@ pub(crate) fn select_all_checkbox(ui: &mut Ui, items: &mut [UpgradeItem]) -> Res
     }
     response
 }
+
+/// Favoriten-Stern zum Anklicken (gemalt, damit keine Icon-Schrift nötig ist).
+pub(crate) fn star(ui: &mut Ui, p: &Palette, on: bool) -> Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let c = rect.center();
+        let point = |i: usize| {
+            let r = if i % 2 == 0 { 9.5 } else { 4.2 };
+            let a = i as f32 * std::f32::consts::PI / 5.0 - std::f32::consts::FRAC_PI_2;
+            c + egui::vec2(a.cos(), a.sin()) * r
+        };
+        let points: Vec<egui::Pos2> = (0..10).map(point).collect();
+        let color = if on || response.hovered() { p.warning } else { p.text_faint };
+        if on {
+            // Ein Stern ist nicht konvex: als Dreiecke um die Mitte füllen.
+            let mut mesh = egui::Mesh::default();
+            mesh.colored_vertex(c, color);
+            for pt in &points {
+                mesh.colored_vertex(*pt, color);
+            }
+            for i in 0..10 {
+                mesh.add_triangle(0, 1 + i, 1 + (i + 1) % 10);
+            }
+            ui.painter().add(egui::Shape::mesh(mesh));
+        }
+        ui.painter()
+            .add(egui::Shape::closed_line(points, Stroke::new(1.4_f32, color)));
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}

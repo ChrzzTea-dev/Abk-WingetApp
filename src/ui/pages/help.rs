@@ -102,13 +102,16 @@ impl WingetApp {
                      bleibt auch nach einem Neustart gleich. Auf deinem PC unter \"Remote\" -> \"Andere PCs steuern\" \
                      klicken, den PC aus der Liste wählen (oder die IP eintragen), beim ersten Mal den \
                      Code eingeben und verbinden. Danach merkt sich die App den Code verschlüsselt. \
-                     Solange die Verbindung besteht, ist die Bedienung am Ziel-PC gesperrt.",
+                     Am Ziel-PC kann dabei normal weitergearbeitet und die Verbindung jederzeit \
+                     getrennt werden. Unter \"Meine PCs\" lassen sich PCs benennen, als Favorit \
+                     markieren und nach Wichtigkeit ordnen.",
                     "On the target PC, only Abk-WingetApp has to be open; remote access starts \
                      automatically. Every PC has a fixed connection code (\"Remote\" page); it \
                      stays the same after a restart. On your PC open \"Remote\" -> \"Control other PCs\", pick the \
                      PC from the list (or enter its IP), enter the code the first time and connect. \
-                     After that the app remembers the code (encrypted). While the connection exists, \
-                     the target PC is locked.",
+                     After that the app remembers the code (encrypted). The target PC can still \
+                     be used normally and can disconnect at any time. Under \"My PCs\" you can name \
+                     PCs, mark favorites and sort them by importance.",
                 ),
             );
             ui.add_space(8.0);

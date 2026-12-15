@@ -6,6 +6,18 @@ optional "  EN: English text" - das ist die englische Fassung für die
 Versionshistorie in der App. Fehlt die EN-Zeile, wird der deutsche Text gezeigt.
 -->
 
+## 0.7.1 - 2026-12-14
+- Neue Liste "Meine PCs" unter Remote: PCs selbst benennen, als Favorit markieren (Stern) und als wichtig oder nicht so wichtig einordnen. Favoriten und wichtige PCs stehen oben.
+  EN: New "My PCs" list under Remote: name PCs yourself, mark favorites (star) and rank them as important or less important. Favorites and important PCs are shown at the top.
+- Der ferngesteuerte PC wird nicht mehr gesperrt: Eine Hinweisleiste zeigt, wer verbunden ist und was gerade läuft, und trennt mit einem Klick.
+  EN: The controlled PC is no longer locked: a note at the top shows who is connected and what is running, and disconnects with one click.
+- Installieren, Aktualisieren und Deinstallieren laufen auf einem PC immer nacheinander, auch wenn gleichzeitig hier und ferngesteuert etwas gestartet wird.
+  EN: Installing, updating and uninstalling always run one after another on a PC, even if started locally and remotely at the same time.
+- Einstellungen bleiben nach einem Neustart erhalten: Design, Akzentfarbe, Sprache, Hintergrund, Konsole - und ob der Fernzugriff erlaubt ist. Vorher war er nach jedem Start wieder eingeschaltet.
+  EN: Settings are kept after a restart: theme, accent color, language, background, console - and whether remote access is allowed. Previously it was switched on again at every start.
+- Behoben: "Fernzugriff ausschalten" beendet eine bestehende Verbindung jetzt sofort (vorher konnte sie bis zu zwei Minuten weiterbestehen).
+  EN: Fixed: switching off remote access now ends an existing connection immediately (previously it could linger for up to two minutes).
+
 ## 0.7.0 - 2026-12-08
 - Komplett neues Design im "Liquid Glass"-Stil: Farbverlauf im Hintergrund, Glas-Karten, Schrift "Inter", helles und dunkles Design per Knopf oben rechts.
   EN: Completely new "liquid glass" design: gradient background, glass cards, the "Inter" font, light and dark theme via the button at the top right.

@@ -69,6 +69,10 @@ pub const NONCE_BYTES: usize = 32;
 /// `tasklist`/`ps`) für andere Benutzer sichtbar ist.
 pub const PASSWORD_ENV_VAR: &str = "WINGET_AGENT_PASSWORD";
 
+/// So beginnt eine Ausgabezeile, die vom Agent selbst kommt (Warten auf einen
+/// anderen Auftrag) und nicht von winget.
+pub const WAIT_PREFIX: &str = "⏳ ";
+
 /// Alle Befehle, die ein Agent ausführen darf (Whitelist).
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -201,6 +205,14 @@ fn args(list: &[&str]) -> Vec<String> {
 }
 
 impl RemoteCommand {
+    /// Ändert der Befehl etwas am PC (statt nur abzufragen)?
+    pub fn changes_packages(&self) -> bool {
+        matches!(
+            self,
+            RemoteCommand::UpgradeIds { .. } | RemoteCommand::Install { .. } | RemoteCommand::Uninstall { .. }
+        )
+    }
+
     /// Übersetzt den Befehl in eine oder mehrere winget-Argumentlisten
     /// (ohne das Programm `winget` selbst). `Err` = Befehl wird abgelehnt.
     pub fn to_invocations(&self) -> Result<Vec<Vec<String>>, String> {

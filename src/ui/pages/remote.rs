@@ -224,48 +224,58 @@ impl WingetApp {
         }
     }
 
-    /// Wird angezeigt, solange ein anderer PC diesen PC steuert.
-    pub(crate) fn page_locked(&mut self, ui: &mut egui::Ui, p: &Palette) {
+    /// Hinweisleiste über jeder Seite, solange ein anderer PC diesen PC
+    /// steuert: wer, was gerade läuft und "Trennen". Gesperrt wird nichts.
+    pub(crate) fn controlled_banner(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let lang = self.language;
         let Some(session) = &self.remote_session else { return };
+        let detail = match (&session.current, session.ending) {
+            (_, true) => pick(
+                lang,
+                "Wird getrennt, der laufende Schritt wird noch beendet …".to_string(),
+                "Disconnecting, the current step is still finishing …".to_string(),
+            ),
+            (Some(current), false) => pick(lang, format!("Läuft gerade: {current}"), format!("Running: {current}")),
+            (None, false) => pick(
+                lang,
+                format!("Verbunden von {}. Du kannst normal weiterarbeiten.", session.ip),
+                format!("Connected from {}. You can keep working normally.", session.ip),
+            ),
+        };
+        let ending = session.ending;
+        let title = pick(
+            lang,
+            format!("{} steuert diesen PC", session.controller),
+            format!("{} is controlling this PC", session.controller),
+        );
+        let mut end = false;
         tinted_card(ui, p.tint(p.warning), |ui| {
-            ui.label(
-                RichText::new(pick(
-                    lang,
-                    format!("Dieser PC wird gerade von {} ferngesteuert", session.controller),
-                    format!("This PC is currently being controlled by {}", session.controller),
-                ))
-                .font(semibold(20.0))
-                .color(p.text),
-            );
-            ui.add_space(4.0);
-            muted(
-                ui,
-                p,
-                pick(
-                    lang,
-                    format!(
-                        "Verbunden von {}. Alle Bereiche sind gesperrt, bis die Verbindung getrennt wird.",
-                        session.ip
-                    ),
-                    format!(
-                        "Connected from {}. Everything is locked until the connection is closed.",
-                        session.ip
-                    ),
-                ),
-            );
-            if let Some(current) = &session.current {
-                ui.add_space(10.0);
-                loading(
-                    ui,
-                    p,
-                    &pick(
-                        lang,
-                        format!("Wird gerade ausgeführt: {current}"),
-                        format!("Currently running: {current}"),
-                    ),
-                );
-            }
+            ui.horizontal(|ui| {
+                // Rechts zuerst, damit ein langer Name den Knopf nie verdrängt.
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(!ending, danger_button(p, self.t("Trennen", "Disconnect")))
+                        .on_hover_text(self.t(
+                            "Beendet die Verbindung. Wer sich gar nicht mehr verbinden soll: \
+                             Remote -> Dieser PC -> Fernzugriff ausschalten oder Code neu erzeugen.",
+                            "Ends the connection. To keep others out completely: \
+                             Remote -> This PC -> switch off remote access or create a new code.",
+                        ))
+                        .clicked()
+                    {
+                        end = true;
+                    }
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.add(egui::Label::new(RichText::new(title).font(semibold(16.0)).color(p.text)).truncate());
+                        ui.add(egui::Label::new(RichText::new(detail).color(p.text_muted)).truncate());
+                    });
+                });
+            });
         });
+        ui.add_space(14.0);
+        if end {
+            self.end_remote_session();
+        }
     }
 }

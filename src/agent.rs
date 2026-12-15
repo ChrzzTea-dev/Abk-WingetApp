@@ -23,6 +23,7 @@
 
 use crate::protocol::*;
 use crate::tls;
+use crate::winget::change_lock;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -59,6 +60,10 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Verbindung als tot und der Agent wird für neue Verbindungen frei. Der
 /// Haupt-PC schickt im Leerlauf alle 20 s einen Ping.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Wie oft eine wartende Sitzung prüft, ob sie beendet werden soll. Nötig, weil
+/// ein `shutdown` aus einem anderen Thread ein wartendes Lesen unter Windows
+/// nicht abbricht.
+const SESSION_POLL: Duration = Duration::from_millis(300);
 /// Wie oft die Annahme-Schleife prüft, ob der Agent beendet werden soll.
 const ACCEPT_POLL: Duration = Duration::from_millis(150);
 
@@ -95,7 +100,11 @@ pub enum AgentEvent {
     /// Ein Auftrag startet (`description` z. B. "Git.Git INSTALLIEREN").
     JobStarted { description: String },
     /// Ein kompletter Auftrag ist fertig.
-    JobFinished { success: bool },
+    JobFinished {
+        success: bool,
+        /// Wurde etwas installiert, aktualisiert oder entfernt?
+        changed: bool,
+    },
     /// Agent wurde beendet (Fernzugriff ausgeschaltet).
     Stopped,
 }
@@ -179,6 +188,8 @@ struct Shared {
     /// Die aktive Sitzung (Kopie des Sockets, damit sie beim Ausschalten
     /// sofort getrennt werden kann). `Some` = ein Haupt-PC ist verbunden.
     session: Mutex<Option<TcpStream>>,
+    /// Am Ziel-PC wurde "Trennen" gedrückt (für den richtigen Trennungsgrund).
+    ended_here: AtomicBool,
     /// TLS-Konfiguration mit dem Zertifikat dieses PCs.
     tls: Arc<rustls::ServerConfig>,
     /// Fingerabdruck dieses Zertifikats (geht in die Anmeldung ein).
@@ -209,6 +220,16 @@ impl AgentHandle {
         }
         *self.shared.password.lock().unwrap() = normalize_password(&code);
         code
+    }
+
+    /// Trennt den gerade verbundenen Haupt-PC; der Fernzugriff bleibt an.
+    /// Ein laufender winget-Aufruf wird nicht abgebrochen (das könnte ein
+    /// Programm halb installiert zurücklassen), weitere starten aber nicht.
+    pub fn disconnect_session(&self) {
+        if let Some(stream) = self.shared.session.lock().unwrap().as_ref() {
+            self.shared.ended_here.store(true, Ordering::SeqCst);
+            let _ = stream.shutdown(Shutdown::Both);
+        }
     }
 
     fn shutdown(&mut self) {
@@ -303,6 +324,7 @@ fn start_background_with(
         password: Mutex::new(normalize_password(&password)),
         guard: Mutex::new(AuthGuard::default()),
         session: Mutex::new(None),
+        ended_here: AtomicBool::new(false),
         tls: tls_config,
         fingerprint: identity.fingerprint.clone(),
         pending: AtomicUsize::new(0),
@@ -390,7 +412,7 @@ fn print_event(event: AgentEvent) {
             println!("✘ Verbindung von {} abgelehnt: {reason}", peer.ip())
         }
         AgentEvent::JobStarted { description } => println!("  → {description}"),
-        AgentEvent::JobFinished { success } => {
+        AgentEvent::JobFinished { success, .. } => {
             println!("  {}", if success { "✔ fertig" } else { "✘ mit Fehler beendet" })
         }
         AgentEvent::Stopped => println!("Agent beendet."),
@@ -633,6 +655,7 @@ fn handle_connection(stream: TcpStream, peer: SocketAddr, shared: &Shared) -> io
             return Ok(());
         }
         *session = Some(raw.try_clone()?);
+        shared.ended_here.store(false, Ordering::SeqCst);
     }
     slot.release();
 
@@ -648,6 +671,11 @@ fn handle_connection(stream: TcpStream, peer: SocketAddr, shared: &Shared) -> io
         Err(e) => format!("Verbindungsfehler: {e}"),
     };
     *shared.session.lock().unwrap() = None;
+    let reason = if shared.ended_here.load(Ordering::SeqCst) {
+        "An diesem PC getrennt.".into()
+    } else {
+        reason
+    };
     close(&mut conn);
     let _ = raw.shutdown(Shutdown::Both);
     // Erst nach dem Aufräumen melden: Danach ist der Agent wieder frei.
@@ -674,7 +702,7 @@ fn start_session(conn: &mut Conn, proof: String) -> io::Result<()> {
     // einer Kopie (unter Windows hat jede Kopie ein eigenes Zeitlimit, sonst
     // os error 10060).
     let sock = &conn.get_ref().sock;
-    sock.set_read_timeout(Some(IDLE_TIMEOUT))?;
+    sock.set_read_timeout(Some(SESSION_POLL))?;
     sock.set_write_timeout(Some(WRITE_TIMEOUT))?;
     let _ = sock.set_nodelay(true);
     send(
@@ -697,13 +725,45 @@ fn local_hostname() -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
+/// Wartet auf die nächste Nachricht und sieht dabei regelmäßig nach, ob die
+/// Sitzung beendet werden soll (dann `Ok(None)`). Halb gelesene Nachrichten
+/// gehen dabei nicht verloren.
+fn next_message(conn: &mut Conn, shared: &Shared) -> io::Result<Option<ClientMessage>> {
+    let started = Instant::now();
+    let mut line: Vec<u8> = Vec::new();
+    loop {
+        if shared.stop.load(Ordering::SeqCst) || shared.ended_here.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let data = match conn.fill_buf() {
+            Ok(data) => data,
+            Err(e) if is_timeout(&e) && started.elapsed() < IDLE_TIMEOUT => continue,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if data.is_empty() {
+            return Ok(None);
+        }
+        let end = data.iter().position(|b| *b == b'\n');
+        let used = end.map_or(data.len(), |i| i + 1);
+        line.extend_from_slice(&data[..used]);
+        conn.consume(used);
+        if end.is_some() || line.len() > MAX_MESSAGE_BYTES {
+            // Größe und Inhalt prüft `read_msg` wie bisher.
+            return read_msg(&mut line.as_slice());
+        }
+    }
+}
+
 /// Läuft, solange der Haupt-PC verbunden ist. Liefert den Trennungsgrund.
 fn session_loop(conn: &mut Conn, shared: &Shared) -> String {
     loop {
-        if shared.stop.load(Ordering::SeqCst) {
-            return "Fernzugriff wurde auf dem Ziel-PC ausgeschaltet.".into();
-        }
-        let msg = match read_msg::<_, ClientMessage>(conn) {
+        let msg = match next_message(conn, shared) {
+            _ if shared.stop.load(Ordering::SeqCst) => {
+                return "Fernzugriff wurde auf dem Ziel-PC ausgeschaltet.".into()
+            }
+            // Nach "Trennen" nichts mehr ausführen, auch wenn noch etwas ankam.
+            _ if shared.ended_here.load(Ordering::SeqCst) => return "An diesem PC getrennt.".into(),
             Ok(Some(m)) => m,
             Ok(None) => return "Haupt-PC hat die Verbindung getrennt.".into(),
             Err(e) if is_timeout(&e) => {
@@ -724,12 +784,7 @@ fn session_loop(conn: &mut Conn, shared: &Shared) -> String {
                 );
                 return format!("Ungültige Nachricht: {e}");
             }
-            Err(e) => {
-                if shared.stop.load(Ordering::SeqCst) {
-                    return "Fernzugriff wurde auf dem Ziel-PC ausgeschaltet.".into();
-                }
-                return format!("Verbindung abgebrochen: {e}");
-            }
+            Err(e) => return format!("Verbindung abgebrochen: {e}"),
         };
 
         let result = match msg {
@@ -779,6 +834,20 @@ fn run_job<W: Write>(
                 description: describe_command(command),
             });
         }
+        // Läuft hier am PC gerade selbst eine Änderung, erst deren Ende abwarten.
+        // Vor `Started`: Wurde inzwischen getrennt, schlägt das Senden fehl und
+        // der Schritt startet gar nicht mehr.
+        let _lock = command.changes_packages().then(|| {
+            change_lock(|| {
+                let _ = write_msg(
+                    out,
+                    &AgentMessage::Line {
+                        job,
+                        text: format!("{WAIT_PREFIX}Wartet, bis der laufende Auftrag am Ziel-PC fertig ist ..."),
+                    },
+                );
+            })
+        });
         write_msg(
             out,
             &AgentMessage::Started {
@@ -799,7 +868,10 @@ fn run_job<W: Write>(
         all_ok &= ok;
         last_code = code;
     }
-    notify(AgentEvent::JobFinished { success: all_ok });
+    notify(AgentEvent::JobFinished {
+        success: all_ok,
+        changed: command.changes_packages(),
+    });
     write_msg(
         out,
         &AgentMessage::Finished {
@@ -1104,6 +1176,82 @@ mod tests {
         guard.global_until = Some(Instant::now() - Duration::from_secs(1));
         assert!(!guard.global_locked());
         assert!(guard.recent.is_empty());
+    }
+
+    /// "Trennen" am Ziel-PC, während ein Auftrag noch auf einen anderen wartet:
+    /// Er darf danach nicht mehr starten. (Nur Windows, weil der große Test
+    /// darunter unter Unix dieselben Umgebungsvariablen benutzt.)
+    #[cfg(windows)]
+    #[test]
+    fn target_pc_can_end_the_session() {
+        // Gibt es nicht - so kann der Test nie ein echtes winget aufrufen.
+        std::env::set_var("WINGET_PROGRAM", "abk-test-kein-programm");
+        let pw = "richtig-und-lang";
+        let (handle, addr, _, events) = spawn_test_agent(pw);
+        let next = || events.recv_timeout(Duration::from_secs(10)).unwrap();
+        let install = |job| ClientMessage::Run {
+            job,
+            command: RemoteCommand::Install { id: "A.B".into() },
+        };
+
+        let (mut c, _) = login(addr, pw);
+        assert!(matches!(next(), AgentEvent::Connected { .. }));
+        let local_change = change_lock(|| {});
+        c.send(&install(1));
+        match c.recv().unwrap().unwrap() {
+            AgentMessage::Line { text, .. } => assert!(text.starts_with(WAIT_PREFIX), "{text}"),
+            other => panic!("unerwartet: {other:?}"),
+        }
+        handle.disconnect_session();
+        drop(local_change);
+        assert!(matches!(next(), AgentEvent::JobStarted { .. }));
+        match next() {
+            AgentEvent::Disconnected { reason, .. } => assert_eq!(reason, "An diesem PC getrennt."),
+            other => panic!("Auftrag lief trotz Trennen weiter: {other:?}"),
+        }
+        assert!(!matches!(c.recv(), Ok(Some(_))));
+
+        // Im Leerlauf trennen: Der Agent wartet gerade auf Daten. Das darf die
+        // Oberfläche, die hier aufruft, nicht anhalten.
+        let (mut c, _) = login(addr, pw);
+        assert!(matches!(next(), AgentEvent::Connected { .. }));
+        std::thread::sleep(Duration::from_millis(300));
+        let start = Instant::now();
+        handle.disconnect_session();
+        assert!(start.elapsed() < Duration::from_secs(1), "blockiert: {:?}", start.elapsed());
+        match next() {
+            AgentEvent::Disconnected { reason, .. } => assert_eq!(reason, "An diesem PC getrennt."),
+            other => panic!("unerwartet: {other:?}"),
+        }
+        assert!(!matches!(c.recv(), Ok(Some(_))));
+
+        // Danach ist der PC wieder erreichbar, und Änderungen werden gemeldet.
+        let (mut c, answer) = login(addr, pw);
+        assert!(matches!(answer, AgentMessage::Hello { .. }));
+        assert!(matches!(next(), AgentEvent::Connected { .. }));
+        // Nachricht in zwei Teilen mit einer Pause, die länger als SESSION_POLL ist.
+        let text = serde_json::to_string(&install(2)).unwrap() + "\n";
+        let (a, b) = text.as_bytes().split_at(20);
+        c.conn.get_mut().write_all(a).unwrap();
+        c.conn.get_mut().flush().unwrap();
+        std::thread::sleep(SESSION_POLL * 2);
+        c.conn.get_mut().write_all(b).unwrap();
+        c.conn.get_mut().flush().unwrap();
+        assert!(matches!(next(), AgentEvent::JobStarted { .. }));
+        assert!(matches!(next(), AgentEvent::JobFinished { success: false, changed: true }));
+        c.raw.shutdown(Shutdown::Both).unwrap();
+        match next() {
+            AgentEvent::Disconnected { reason, .. } => assert_ne!(reason, "An diesem PC getrennt."),
+            other => panic!("unerwartet: {other:?}"),
+        }
+
+        // Fernzugriff ausschalten beendet auch eine Sitzung im Leerlauf.
+        let (_c, _) = login(addr, pw);
+        assert!(matches!(next(), AgentEvent::Connected { .. }));
+        std::thread::sleep(Duration::from_millis(300));
+        drop(handle);
+        while !matches!(next(), AgentEvent::Disconnected { .. }) {}
+        std::env::remove_var(PASSWORD_ENV_VAR);
     }
 
     /// Alle Netzwerk-Tests in einem, weil sie Umgebungsvariablen setzen

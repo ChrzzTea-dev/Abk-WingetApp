@@ -34,6 +34,7 @@ mod agent;
 mod history;
 mod protocol;
 mod remote_ui;
+mod settings;
 mod tls;
 mod updater;
 
