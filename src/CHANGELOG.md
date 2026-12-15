@@ -6,6 +6,22 @@ optional "  EN: English text" - das ist die englische Fassung für die
 Versionshistorie in der App. Fehlt die EN-Zeile, wird der deutsche Text gezeigt.
 -->
 
+## 0.8.0 - 2026-12-15
+- Wichtig: Diese Version muss auf allen PCs installiert sein, die sich verbinden sollen. Mit älteren Versionen klappt die Verbindung nicht mehr.
+  EN: Important: this version must be installed on all PCs that should connect. Connections to older versions no longer work.
+- Verbindungsanfrage: Möchte sich ein neuer PC verbinden, muss am Ziel-PC jemand "Einmal erlauben" oder "Immer erlauben" drücken. Der Verbindungscode allein reicht nicht mehr. Das gilt einmalig auch für PCs, die bisher schon verbunden waren.
+  EN: Connection request: if a new PC wants to connect, someone at the target PC has to press "Allow once" or "Always allow". The connection code alone is no longer enough. This also applies once to PCs that were connected before.
+- Der steuernde PC weist sich mit einem eigenen Sicherheits-Zertifikat aus. Dauerhaft erlaubte PCs stehen unter Remote -> Dieser PC und lassen sich dort jederzeit entziehen.
+  EN: The controlling PC identifies itself with its own security certificate. Always allowed PCs are listed under Remote -> This PC and can be revoked there at any time.
+- Chat zwischen verbundenen PCs, auch während einer laufenden Installation. Nachrichten sind verschlüsselt und werden nicht gespeichert.
+  EN: Chat between connected PCs, even while an installation is running. Messages are encrypted and not saved.
+- Verbindungen bleiben auch bei minimiertem Fenster bestehen.
+  EN: Connections stay alive even when the window is minimized.
+- Eine Verbindungsanfrage holt das Fenster nach vorn, auch wenn es minimiert ist. Bei Chat-Nachrichten blinkt das Symbol in der Taskleiste.
+  EN: A connection request brings the window to the front, even if it is minimized. Chat messages make the taskbar icon flash.
+- Behoben: Rote Schaltflächen sind im dunklen Design jetzt gut lesbar, und lange Meldungen überdecken in der eingeklappten Konsole nichts mehr.
+  EN: Fixed: red buttons are now easy to read in the dark theme, and long messages no longer cover anything in the collapsed console.
+
 ## 0.7.1 - 2026-12-14
 - Neue Liste "Meine PCs" unter Remote: PCs selbst benennen, als Favorit markieren (Stern) und als wichtig oder nicht so wichtig einordnen. Favoriten und wichtige PCs stehen oben.
   EN: New "My PCs" list under Remote: name PCs yourself, mark favorites (star) and rank them as important or less important. Favorites and important PCs are shown at the top.

@@ -20,6 +20,7 @@ use eframe::egui;
 
 mod actions;
 mod app;
+mod attention;
 mod autostart;
 mod clock;
 mod i18n;
@@ -31,11 +32,13 @@ mod winget;
 
 // Fernsteuerung: Protokoll, Agent (läuft in der App mit) und Remote-Fenster.
 mod agent;
+mod chat;
 mod history;
 mod protocol;
 mod remote_ui;
 mod settings;
 mod tls;
+mod trust;
 mod updater;
 
 // Alles, was früher direkt in main.rs stand, ist weiterhin unter `crate::...`

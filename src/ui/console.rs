@@ -71,10 +71,15 @@ impl WingetApp {
                         if !self.console_open {
                             if let Some(last) = self.terminal_lines.last() {
                                 ui.add_space(8.0);
-                                ui.add(
-                                    egui::Label::new(RichText::new(&last.text).monospace().color(CONSOLE_MUTED))
-                                        .truncate(),
-                                );
+                                // Rechts Platz für Status und "Ausklappen" lassen.
+                                let width = (ui.available_width() - 220.0).max(0.0);
+                                ui.scope(|ui| {
+                                    ui.set_max_width(width);
+                                    ui.add(
+                                        egui::Label::new(RichText::new(&last.text).monospace().color(CONSOLE_MUTED))
+                                            .truncate(),
+                                    );
+                                });
                             }
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

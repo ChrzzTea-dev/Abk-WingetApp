@@ -31,6 +31,7 @@
 //! zusammengefasst in der Aktivitätskonsole der App.
 
 use crate::agent::is_progress_line;
+use crate::chat::Chat;
 use crate::i18n::Language;
 use crate::protocol::*;
 use crate::theme::{semibold, Palette};
@@ -43,7 +44,7 @@ use std::io::{self, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -110,7 +111,7 @@ fn probe_host(ip: Ipv4Addr, port: u16) -> Option<DiscoveredPc> {
     let _ = stream.set_read_timeout(Some(SCAN_READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(SCAN_READ_TIMEOUT));
 
-    let (hostname, version, compatible, busy, fingerprint) = match tls::connect(stream) {
+    let (hostname, version, compatible, busy, fingerprint) = match tls::connect(stream, None) {
         Ok((mut tls, fp)) => {
             let mut lines = tls::LineReader::default();
             send_raw(
@@ -350,7 +351,13 @@ struct PcEdit {
 /// Reihenfolge in "Meine PCs": Favoriten, dann Wichtigkeit, dann zuletzt verbunden.
 fn display_order(list: &[KnownPc]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..list.len()).collect();
-    order.sort_by_key(|&i| (!list[i].favorite, list[i].priority, std::cmp::Reverse(list[i].last_connected)));
+    order.sort_by_key(|&i| {
+        (
+            !list[i].favorite,
+            list[i].priority,
+            std::cmp::Reverse(list[i].last_connected),
+        )
+    });
     order
 }
 
@@ -504,6 +511,12 @@ enum UiEvent {
         /// MAC-Adresse der Gegenstelle ("–", wenn nicht ermittelbar).
         mac: String,
     },
+    /// Am Ziel-PC muss jetzt jemand zustimmen.
+    Waiting {
+        conn: u64,
+        /// Fingerabdruck DIESES PCs (zum Vergleichen mit der Anzeige dort).
+        own_fingerprint: String,
+    },
     ConnectFailed {
         conn: u64,
         error: String,
@@ -534,6 +547,7 @@ enum Tab {
     Updates,
     Install,
     Uninstall,
+    Chat,
 }
 
 /// Was der gerade laufende Auftrag ist - bestimmt, wohin seine Ausgabe geht
@@ -609,7 +623,12 @@ pub struct RemotePanel {
     conn_id: u64,
     next_job: u64,
     running: Option<RunningJob>,
-    last_sent: Instant,
+    /// Bricht das Warten auf die Bestätigung ab.
+    cancel: Arc<AtomicBool>,
+    /// `Some(eigener Fingerabdruck)`, solange am Ziel-PC nachgefragt wird.
+    waiting: Option<String>,
+    /// Chat mit dem verbundenen Ziel-PC.
+    chat: Chat,
     tab: Tab,
 
     // --- Ausgabe ---
@@ -668,7 +687,9 @@ impl Default for RemotePanel {
             conn_id: 0,
             next_job: 1,
             running: None,
-            last_sent: Instant::now(),
+            cancel: Arc::default(),
+            waiting: None,
+            chat: Chat::default(),
             tab: Tab::Updates,
 
             outbox: Vec::new(),
@@ -741,6 +762,8 @@ impl From<String> for HandshakeError {
 
 /// Zeitlimit für Verbindungsaufbau und Anmeldung.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Beim Warten auf die Bestätigung: so oft nachsehen, ob abgebrochen wurde.
+const WAIT_POLL: Duration = Duration::from_millis(200);
 /// Wie lange der Verbindungs-Thread höchstens auf Daten wartet, bevor er
 /// nachsieht, ob etwas zu senden ist.
 const IO_POLL: Duration = Duration::from_millis(40);
@@ -749,7 +772,17 @@ const IO_POLL: Duration = Duration::from_millis(40);
 /// Fingerabdruck und führt die gegenseitige Anmeldung durch. Der Code selbst
 /// wird nie gesendet - nur ein an Zertifikat und Zufallswerte gebundener
 /// HMAC-Nachweis; umgekehrt muss der Ziel-PC beweisen, dass er den Code kennt.
-fn handshake(addr: &str, password: &str, pinned: Option<&str>) -> Result<Session, HandshakeError> {
+///
+/// `me` ist das Zertifikat dieses PCs. Muss am Ziel-PC erst jemand zustimmen,
+/// wird `on_wait` aufgerufen; `cancel` bricht das Warten ab.
+fn handshake(
+    addr: &str,
+    password: &str,
+    pinned: Option<&str>,
+    me: &tls::AgentIdentity,
+    cancel: &AtomicBool,
+    on_wait: &dyn Fn(),
+) -> Result<Session, HandshakeError> {
     let sock = addr
         .to_socket_addrs()
         .map_err(|e| format!("Adresse ungültig: {e}"))?
@@ -767,7 +800,7 @@ fn handshake(addr: &str, password: &str, pinned: Option<&str>) -> Result<Session
     stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT)).map_err(set)?;
     let raw = stream.try_clone().map_err(set)?;
 
-    let (mut tls, fingerprint) = tls::connect(stream).map_err(|e| {
+    let (mut tls, fingerprint) = tls::connect(stream, Some(me)).map_err(|e| {
         format!(
             "Keine verschlüsselte Verbindung möglich ({e}). Läuft auf dem Ziel-PC noch eine \
              ältere Abk-WingetApp? Bitte dort Version 0.6.0 installieren."
@@ -818,7 +851,26 @@ fn handshake(addr: &str, password: &str, pinned: Option<&str>) -> Result<Session
     let response = compute_auth_response(password, &client_nonce, &nonce, &fingerprint);
     send_raw(&mut tls, &ClientMessage::Auth { response }).map_err(set)?;
 
-    match read_agent(&mut tls, &mut lines) {
+    let mut waiting: Option<Instant> = None;
+    let reply = loop {
+        match (read_agent(&mut tls, &mut lines), waiting) {
+            (Ok(Some(AgentMessage::ApprovalNeeded)), None) => {
+                tls.sock.set_read_timeout(Some(WAIT_POLL)).map_err(set)?;
+                waiting = Some(Instant::now());
+                on_wait();
+            }
+            (Err(e), Some(since)) if e.kind() == io::ErrorKind::TimedOut => {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err("Anfrage abgebrochen.".to_string().into());
+                }
+                if since.elapsed() > APPROVAL_TIMEOUT + HANDSHAKE_TIMEOUT {
+                    return Err("Der Ziel-PC antwortet nicht mehr.".to_string().into());
+                }
+            }
+            (reply, _) => break reply,
+        }
+    };
+    match reply {
         Ok(Some(AgentMessage::Hello {
             protocol,
             agent_version,
@@ -880,13 +932,24 @@ fn io_loop(
         return;
     }
     let _ = tls.sock.set_write_timeout(Some(Duration::from_secs(30)));
+    // Hier statt in der Oberfläche, damit die Verbindung auch bei minimiertem
+    // Fenster und während eines langen Auftrags bestehen bleibt.
+    let mut last_sent = Instant::now();
     let disconnected = |reason: String| {
         let _ = tx.send(UiEvent::Disconnected { conn, reason });
     };
     loop {
+        if last_sent.elapsed() >= KEEPALIVE_INTERVAL {
+            last_sent = Instant::now();
+            if let Err(e) = write_msg(&mut tls, &ClientMessage::Ping) {
+                disconnected(format!("Senden fehlgeschlagen - Verbindung verloren ({e})."));
+                return;
+            }
+        }
         loop {
             match outgoing.try_recv() {
                 Ok(msg) => {
+                    last_sent = Instant::now();
                     if let Err(e) = write_msg(&mut tls, &msg) {
                         disconnected(format!("Senden fehlgeschlagen - Verbindung verloren ({e})."));
                         return;
@@ -904,6 +967,9 @@ fn io_loop(
         match lines.poll_line(&mut tls, MAX_MESSAGE_BYTES) {
             Ok(tls::Polled::Line(line)) => match serde_json::from_str::<AgentMessage>(line.trim_end()) {
                 Ok(msg) => {
+                    if matches!(msg, AgentMessage::Chat { .. }) {
+                        crate::attention::flash_window();
+                    }
                     if tx.send(UiEvent::Agent { conn, msg }).is_err() {
                         return;
                     }
@@ -956,6 +1022,16 @@ impl RemotePanel {
             .iter()
             .find(|k| k.hostname.eq_ignore_ascii_case(hostname))
             .map_or(hostname, KnownPc::display_name)
+    }
+
+    /// Ungelesene Chat-Nachrichten des verbundenen Ziel-PCs.
+    pub fn unread_chat(&self) -> usize {
+        // Ohne Verbindung ist der Chat nicht erreichbar, also auch kein Hinweis.
+        if self.is_connected() {
+            self.chat.unread
+        } else {
+            0
+        }
     }
 
     /// Anzahl der zuletzt gefundenen, verbindbaren PCs im Netzwerk (für die
@@ -1066,49 +1142,70 @@ impl RemotePanel {
         }
         let tx = self.tx.clone();
 
-        std::thread::spawn(move || match handshake(&addr, &password, pinned.as_deref()) {
-            Ok(session) => {
-                // Für die Liste "Meine PCs": Gegenstelle und MAC (aus
-                // der ARP-Tabelle, die durch die Verbindung gerade gefüllt ist).
-                let peer_ip = session.raw.peer_addr().ok().map(|a| a.ip());
-                let mac = match peer_ip {
-                    Some(IpAddr::V4(ip)) => mac_for_ip(ip),
-                    _ => None,
+        self.waiting = None;
+        self.cancel = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::clone(&self.cancel);
+        std::thread::spawn(move || {
+            let me = match tls::AgentIdentity::load_or_create(tls::identity_dir().as_deref()) {
+                Ok(me) => me,
+                Err(e) => {
+                    let error = format!("Das eigene Zertifikat konnte nicht geladen werden: {e}");
+                    let _ = tx.send(UiEvent::ConnectFailed { conn, error });
+                    return;
                 }
-                .unwrap_or_else(|| NO_MAC.to_string());
-                let (out_tx, out_rx) = channel();
-                let Session {
-                    tls,
-                    lines,
-                    raw,
-                    hostname,
-                    agent_version,
-                    admin,
-                    fingerprint,
-                } = session;
-                let _ = tx.send(UiEvent::Connected {
+            };
+            let on_wait = || {
+                let _ = tx.send(UiEvent::Waiting {
                     conn,
-                    link: Link { tx: out_tx, raw },
-                    fingerprint,
-                    hostname,
-                    agent_version,
-                    admin,
-                    peer_ip,
-                    mac,
+                    own_fingerprint: me.fingerprint.clone(),
                 });
-                // Ab hier: Senden und Empfangen im Verbindungs-Thread.
-                io_loop(conn, tls, lines, out_rx, tx);
-            }
-            Err(HandshakeError::CertChanged { fingerprint }) => {
-                let _ = tx.send(UiEvent::CertChanged { conn, fingerprint });
-            }
-            Err(HandshakeError::Failed(error)) => {
-                let _ = tx.send(UiEvent::ConnectFailed { conn, error });
+            };
+            match handshake(&addr, &password, pinned.as_deref(), &me, &cancel, &on_wait) {
+                Ok(session) => {
+                    // Für die Liste "Meine PCs": Gegenstelle und MAC (aus
+                    // der ARP-Tabelle, die durch die Verbindung gerade gefüllt ist).
+                    let peer_ip = session.raw.peer_addr().ok().map(|a| a.ip());
+                    let mac = match peer_ip {
+                        Some(IpAddr::V4(ip)) => mac_for_ip(ip),
+                        _ => None,
+                    }
+                    .unwrap_or_else(|| NO_MAC.to_string());
+                    let (out_tx, out_rx) = channel();
+                    let Session {
+                        tls,
+                        lines,
+                        raw,
+                        hostname,
+                        agent_version,
+                        admin,
+                        fingerprint,
+                    } = session;
+                    let _ = tx.send(UiEvent::Connected {
+                        conn,
+                        link: Link { tx: out_tx, raw },
+                        fingerprint,
+                        hostname,
+                        agent_version,
+                        admin,
+                        peer_ip,
+                        mac,
+                    });
+                    // Ab hier: Senden und Empfangen im Verbindungs-Thread.
+                    io_loop(conn, tls, lines, out_rx, tx);
+                }
+                Err(HandshakeError::CertChanged { fingerprint }) => {
+                    let _ = tx.send(UiEvent::CertChanged { conn, fingerprint });
+                }
+                Err(HandshakeError::Failed(error)) => {
+                    let _ = tx.send(UiEvent::ConnectFailed { conn, error });
+                }
             }
         });
     }
 
     fn mark_disconnected(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        self.waiting = None;
         if let Some(link) = self.link.take() {
             link.close();
         }
@@ -1285,7 +1382,6 @@ impl RemotePanel {
             self.log(LogKind::Error, "✖ Senden fehlgeschlagen - Verbindung verloren.");
             return false;
         }
-        self.last_sent = Instant::now();
         true
     }
 
@@ -1412,11 +1508,6 @@ impl RemotePanel {
                 _ => {}
             }
         }
-        // Keep-Alive: Im Leerlauf regelmäßig pingen. Während ein Auftrag
-        // läuft, ist der Ziel-PC beschäftigt und liest nicht.
-        if self.running.is_none() && self.last_sent.elapsed() >= KEEPALIVE_INTERVAL {
-            self.send(&ClientMessage::Ping);
-        }
     }
 
     // ------------------------------------------------------------------
@@ -1461,7 +1552,8 @@ impl RemotePanel {
                     // damit er nicht versehentlich für einen anderen PC gilt.
                     self.password.clear();
                     self.link = Some(link);
-                    self.last_sent = Instant::now();
+                    self.chat.start(&fingerprint);
+                    self.waiting = None;
                     self.log(
                         LogKind::Success,
                         format!(
@@ -1494,8 +1586,18 @@ impl RemotePanel {
                     self.search_results.clear();
                     self.searched_for.clear();
                 }
+                UiEvent::Waiting { conn, own_fingerprint } => {
+                    if conn == self.conn_id {
+                        self.log(
+                            LogKind::Info,
+                            "Der Code stimmt. Am Ziel-PC muss jetzt jemand die Verbindung erlauben ...",
+                        );
+                        self.waiting = Some(own_fingerprint);
+                    }
+                }
                 UiEvent::ConnectFailed { conn, error } => {
                     if conn == self.conn_id {
+                        self.waiting = None;
                         self.state = ConnState::Disconnected;
                         let attempt = self.attempt.take().filter(|a| a.conn == conn);
                         match attempt.and_then(|a| a.saved_for) {
@@ -1554,6 +1656,14 @@ impl RemotePanel {
             AgentMessage::Error { message } => {
                 self.log(LogKind::Error, format!("⚠ Ziel-PC meldet: {message}"));
                 self.running = None;
+                return;
+            }
+            AgentMessage::Chat { text } => {
+                if let Some(text) = clean_chat(text) {
+                    let host = self.hostname();
+                    self.chat.received(text);
+                    self.log(LogKind::Info, format!("Neue Chat-Nachricht von {host}."));
+                }
                 return;
             }
             _ => None, // Pong, Hello, Challenge, AuthFailed
@@ -1848,10 +1958,15 @@ impl RemotePanel {
         ui.add_space(16.0);
 
         if self.is_connected() {
+            let chat_label = match self.chat.unread {
+                0 => "Chat".to_string(),
+                n => format!("Chat ({n})"),
+            };
             let tabs = [
                 (Tab::Updates, if en { "Updates" } else { "Updates" }),
                 (Tab::Install, if en { "Install" } else { "Installieren" }),
                 (Tab::Uninstall, if en { "Uninstall" } else { "Deinstallieren" }),
+                (Tab::Chat, chat_label.as_str()),
             ];
             segmented(ui, p, &mut self.tab, &tabs);
             ui.add_space(14.0);
@@ -1859,6 +1974,7 @@ impl RemotePanel {
                 Tab::Updates => self.updates_card(ui, p, en),
                 Tab::Install => self.install_card(ui, p, en),
                 Tab::Uninstall => self.uninstall_card(ui, p, en),
+                Tab::Chat => self.chat_card(ui, p, en),
             }
         } else {
             self.known_card(ui, p, en);
@@ -1867,6 +1983,24 @@ impl RemotePanel {
 
         self.edit_dialog(ui.ctx(), p, en);
         self.confirm_uninstall_dialog(ui.ctx(), p, en);
+    }
+
+    fn chat_card(&mut self, ui: &mut egui::Ui, p: &Palette, en: bool) {
+        let host = self.hostname();
+        let mut send = None;
+        card(ui, p, |ui| {
+            card_title(ui, p, &format!("Chat: {host}"));
+            ui.add_space(6.0);
+            // So hoch, dass das Eingabefeld ohne Scrollen sichtbar bleibt.
+            let space = ui.clip_rect().bottom() - ui.cursor().top();
+            let height = (space - 90.0).clamp(100.0, 420.0);
+            send = self.chat.ui(ui, p, en, &host, height);
+        });
+        if let Some(text) = send {
+            if self.send(&ClientMessage::Chat { text: text.clone() }) {
+                self.chat.sent(text);
+            }
+        }
     }
 
     /// Warnung "Zertifikat geändert" mit der Möglichkeit, dem neuen
@@ -2022,6 +2156,41 @@ impl RemotePanel {
                         }
                     });
                 });
+                return;
+            }
+
+            if let Some(own) = &self.waiting {
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(secondary_button(p, if en { "Cancel" } else { "Abbrechen" }))
+                            .clicked()
+                        {
+                            do_disconnect = true;
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            loading(
+                                ui,
+                                p,
+                                if en {
+                                    "Someone at the target PC has to allow the connection now …"
+                                } else {
+                                    "Am Ziel-PC muss jetzt jemand die Verbindung erlauben …"
+                                },
+                            );
+                        });
+                    });
+                });
+                ui.add_space(4.0);
+                faint(
+                    ui,
+                    p,
+                    if en {
+                        format!("Certificate of this PC for comparison: {}", tls::short_fingerprint(own))
+                    } else {
+                        format!("Zertifikat dieses PCs zum Vergleichen: {}", tls::short_fingerprint(own))
+                    },
+                );
                 return;
             }
 
@@ -2216,10 +2385,16 @@ impl RemotePanel {
                                 pill(ui, p.danger, k.priority.label(en));
                             }
                             Priority::Normal => {
-                                ui.add(egui::Label::new(RichText::new(k.priority.label(en)).color(p.text_muted)).truncate());
+                                ui.add(
+                                    egui::Label::new(RichText::new(k.priority.label(en)).color(p.text_muted))
+                                        .truncate(),
+                                );
                             }
                             Priority::Low => {
-                                ui.add(egui::Label::new(RichText::new(k.priority.label(en)).color(p.text_faint)).truncate());
+                                ui.add(
+                                    egui::Label::new(RichText::new(k.priority.label(en)).color(p.text_faint))
+                                        .truncate(),
+                                );
                             }
                         });
                         cell_right(ui, w[4], ROW_H, |ui| {
@@ -2273,7 +2448,9 @@ impl RemotePanel {
     /// Dialog "PC bearbeiten": Name, Wichtigkeit, gespeicherte Daten, Entfernen.
     fn edit_dialog(&mut self, ctx: &egui::Context, p: &Palette, en: bool) {
         let Some(mut edit) = self.editing.take() else { return };
-        let Some(i) = self.known_for(&edit.hostname, &edit.mac) else { return };
+        let Some(i) = self.known_for(&edit.hostname, &edit.mac) else {
+            return;
+        };
         let k = &self.known[i];
         let (mut save, mut cancel, mut remove) = (false, ctx.input(|i| i.key_pressed(egui::Key::Escape)), false);
         egui::Window::new("remote_edit_pc")
@@ -2702,7 +2879,9 @@ impl RemotePanel {
                             ui.add(egui::Label::new(RichText::new(&item.id).small().color(p.text_faint)).truncate());
                         });
                         cell(ui, w[3], 40.0, |ui| {
-                            ui.add(egui::Label::new(RichText::new(&item.installed_version).color(p.text_muted)).truncate());
+                            ui.add(
+                                egui::Label::new(RichText::new(&item.installed_version).color(p.text_muted)).truncate(),
+                            );
                         });
                         cell(ui, w[4], 40.0, |ui| {
                             ui.add(
@@ -3203,6 +3382,8 @@ mod tests {
         /// Gibt sich als Ziel-PC aus, kennt den Code aber nicht.
         Impostor,
         /// Beantwortet die Netzwerk-Suche.
+        /// Lässt erst am Ziel-PC nachfragen und antwortet dann nicht mehr.
+        Asks,
         Discover,
     }
 
@@ -3220,7 +3401,7 @@ mod tests {
             let mut seen = Vec::new();
             let (tcp, _) = listener.accept().unwrap();
             tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            let Ok(tls) = tls::accept(tcp, config) else {
+            let Ok((tls, _)) = tls::accept(tcp, config) else {
                 return seen;
             };
             let mut conn = BufReader::new(tls);
@@ -3256,6 +3437,11 @@ mod tests {
                 Ok(Some(ClientMessage::Auth { .. })) => seen.push("auth".into()),
                 _ => return seen,
             }
+            if matches!(mode, Fake::Asks) {
+                write_msg(conn.get_mut(), &AgentMessage::ApprovalNeeded).unwrap();
+                assert!(matches!(read_msg::<_, ClientMessage>(&mut conn), Ok(None) | Err(_)));
+                return seen;
+            }
             let proof_code = match mode {
                 Fake::Impostor => "GERATEN-FALSCH",
                 _ => code,
@@ -3282,11 +3468,35 @@ mod tests {
         (addr, fp, handle)
     }
 
+    fn try_handshake(addr: SocketAddr, code: &str, pinned: Option<&str>) -> Result<Session, HandshakeError> {
+        let me = tls::AgentIdentity::generate().unwrap();
+        handshake(&addr.to_string(), code, pinned, &me, &AtomicBool::new(false), &|| {})
+    }
+
+    /// Wartet der Ziel-PC auf eine Bestätigung, lässt sich das abbrechen.
+    #[test]
+    fn waiting_for_approval_can_be_cancelled() {
+        let (addr, _, agent) = fake_agent("CODE", Fake::Asks);
+        let me = tls::AgentIdentity::generate().unwrap();
+        let cancel = AtomicBool::new(false);
+        let waited = AtomicBool::new(false);
+        let on_wait = || {
+            waited.store(true, Ordering::SeqCst);
+            cancel.store(true, Ordering::SeqCst);
+        };
+        match handshake(&addr.to_string(), "CODE", None, &me, &cancel, &on_wait) {
+            Err(HandshakeError::Failed(e)) => assert!(e.contains("abgebrochen"), "{e}"),
+            _ => panic!("darf nicht verbinden"),
+        }
+        assert!(waited.load(Ordering::SeqCst));
+        assert_eq!(agent.join().unwrap(), vec!["hello", "auth"]);
+    }
+
     #[test]
     fn handshake_checks_agent_proof_and_runs_io_loop() {
         // Echter Ziel-PC: Anmeldung klappt, Ping/Pong läuft über den Verbindungs-Thread.
         let (addr, fp, agent) = fake_agent("CODE-1234-5678", Fake::Honest);
-        let session = match handshake(&addr.to_string(), "CODE-1234-5678", Some(&fp)) {
+        let session = match try_handshake(addr, "CODE-1234-5678", Some(&fp)) {
             Ok(s) => s,
             Err(HandshakeError::Failed(e)) => panic!("{e}"),
             Err(HandshakeError::CertChanged { .. }) => panic!("Zertifikat passt doch"),
@@ -3312,7 +3522,7 @@ mod tests {
 
         // Falscher Ziel-PC, der den Code nicht kennt: Abbruch trotz TLS.
         let (addr, _, agent) = fake_agent("CODE-1234-5678", Fake::Impostor);
-        match handshake(&addr.to_string(), "CODE-1234-5678", None) {
+        match try_handshake(addr, "CODE-1234-5678", None) {
             Err(HandshakeError::Failed(e)) => assert!(e.contains("nachweisen"), "{e}"),
             _ => panic!("Betrüger darf nicht akzeptiert werden"),
         }
@@ -3325,7 +3535,7 @@ mod tests {
     fn changed_certificate_stops_before_sending() {
         let (addr, real_fp, agent) = fake_agent("CODE", Fake::Honest);
         let pinned = "00".repeat(32);
-        match handshake(&addr.to_string(), "CODE", Some(&pinned)) {
+        match try_handshake(addr, "CODE", Some(&pinned)) {
             Err(HandshakeError::CertChanged { fingerprint }) => assert_eq!(fingerprint, real_fp),
             _ => panic!("Zertifikatswechsel muss erkannt werden"),
         }
@@ -3477,7 +3687,10 @@ mod tests {
         list[w].priority = Priority::High;
         list[f].favorite = true;
         list[f].set_alias("  Empfang  ");
-        let order: Vec<&str> = display_order(&list).into_iter().map(|i| list[i].display_name()).collect();
+        let order: Vec<&str> = display_order(&list)
+            .into_iter()
+            .map(|i| list[i].display_name())
+            .collect();
         assert_eq!(order, ["Empfang", "WICHTIG", "NEU", "ALT"]);
 
         // Erneutes Verbinden behält alles; eine volle Liste wirft nur PCs ohne

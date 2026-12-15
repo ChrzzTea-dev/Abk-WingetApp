@@ -159,8 +159,14 @@ pub(crate) fn quick_action(ui: &mut Ui, p: &Palette, text: &str, color: Color32,
 
 /// Gefährliche Aktion (Deinstallieren): rote Schrift auf ruhiger Fläche.
 pub(crate) fn danger_button(p: &Palette, text: impl Into<String>) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.into()).color(p.danger))
-        .fill(p.tint(p.danger))
+    // Dunkel: Rot auf Rot wäre kaum lesbar, deshalb weiße Schrift auf kräftigem Rot.
+    let (text_color, fill) = if p.dark {
+        (Color32::WHITE, Color32::from_rgb(176, 42, 55))
+    } else {
+        (p.danger, p.tint(p.danger))
+    };
+    egui::Button::new(RichText::new(text.into()).color(text_color))
+        .fill(fill)
         .stroke(Stroke::NONE)
         .rounding(8.0)
 }

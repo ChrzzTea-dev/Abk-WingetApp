@@ -11,6 +11,10 @@
 //! 3. Haupt-PC -> `Auth { response }` = HMAC(Code, "client" | Nonces | Fingerabdruck)
 //! 4. Ziel-PC  -> `Hello { proof }`   = HMAC(Code, "agent"  | Nonces | Fingerabdruck)
 //!
+//! Ab Protokoll 5 zeigt auch der Haupt-PC beim TLS-Aufbau sein Zertifikat. Kennt
+//! der Ziel-PC es noch nicht, antwortet er nach Schritt 3 mit `ApprovalNeeded`
+//! und schickt Schritt 4 erst, wenn dort jemand zugestimmt hat.
+//!
 //! Der Code selbst wird nie übertragen. Weil der Fingerabdruck des
 //! TLS-Zertifikats in beide Werte eingeht, scheitert ein Angreifer, der sich
 //! mit eigenem Zertifikat dazwischenschaltet - auf beiden Seiten.
@@ -30,7 +34,9 @@ type HmacSha256 = Hmac<Sha256>;
 /// Wird beim Handshake verglichen. Bei inkompatiblen Änderungen erhöhen.
 /// Version 3: zusätzlich Netzwerk-Suche (Discover/DiscoverReply).
 /// Version 4 (0.6.0): TLS 1.3, gegenseitige Anmeldung mit Channel Binding.
-pub const PROTOCOL_VERSION: u32 = 4;
+/// Version 5 (0.8.0): Haupt-PC weist sich mit Zertifikat aus, Bestätigung am
+/// Ziel-PC, Chat.
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// Standard-Port des Agents.
 pub const DEFAULT_AGENT_PORT: u16 = 47800;
@@ -118,6 +124,8 @@ pub enum ClientMessage {
     Auth { response: String },
     Run { job: u64, command: RemoteCommand },
     Ping,
+    /// Chat-Nachricht (siehe [`clean_chat`]).
+    Chat { text: String },
     /// Netzwerk-Suche: Fragt nur, wer hier lauscht. Wird ohne Passwort
     /// beantwortet (nur Rechnername, Version und Belegt-Status - keine
     /// Steuerung möglich).
@@ -180,6 +188,34 @@ pub enum AgentMessage {
     /// Allgemeiner Protokollfehler (nach dem Senden wird die Verbindung beendet).
     Error { message: String },
     Pong,
+    /// Der Code stimmt, aber am Ziel-PC muss noch jemand zustimmen.
+    ApprovalNeeded,
+    /// Chat-Nachricht (siehe [`clean_chat`]).
+    Chat { text: String },
+}
+
+/// So lange wartet eine Verbindungsanfrage am Ziel-PC auf eine Antwort.
+pub const APPROVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Längste Chat-Nachricht in Zeichen.
+pub const MAX_CHAT_CHARS: usize = 1000;
+
+/// Bringt fremden Text in eine Zeile ohne Steuerzeichen und Zeichen, die die
+/// Schreibrichtung umdrehen (damit ließe sich ein Name fälschen).
+pub fn clean_text(text: &str, max: usize) -> Option<String> {
+    let text: String = text
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .filter(|c| !c.is_control() && !matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
+        .take(max)
+        .collect();
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// Chat-Text, der gesendet oder angezeigt werden darf (`None` = leer).
+pub fn clean_chat(text: &str) -> Option<String> {
+    clean_text(text, MAX_CHAT_CHARS)
 }
 
 /// Erlaubt sind nur Zeichen, wie sie in winget-Paket-IDs vorkommen.
@@ -557,6 +593,10 @@ pub fn normalize_password(input: &str) -> String {
 /// `~/.config/WingetApp`. Der Ordnername bleibt bewusst "WingetApp", damit
 /// die Liste "Bereits verbunden" aus älteren Versionen erhalten bleibt.
 pub fn app_data_dir() -> Option<PathBuf> {
+    // Tests dürfen nie die echten Daten des angemeldeten Benutzers anfassen.
+    if cfg!(test) {
+        return Some(std::env::temp_dir().join(format!("abk-test-{}", std::process::id())));
+    }
     let base = std::env::var_os("APPDATA")
         .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
         .map(PathBuf::from)
@@ -1036,6 +1076,14 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(reply, AgentMessage::DiscoverReply { busy: false, .. }));
+    }
+
+    #[test]
+    fn foreign_text_is_cleaned() {
+        assert_eq!(clean_chat(" Hallo\r\nWelt\u{7} ").as_deref(), Some("Hallo  Welt"));
+        assert_eq!(clean_text("CHEF\u{202E}CP", 64).as_deref(), Some("CHEFCP"));
+        assert_eq!(clean_chat(" \n "), None);
+        assert_eq!(clean_chat(&"ä".repeat(5000)).unwrap().chars().count(), MAX_CHAT_CHARS);
     }
 
     #[test]

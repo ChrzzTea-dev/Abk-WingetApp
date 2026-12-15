@@ -101,17 +101,21 @@ impl WingetApp {
                      automatisch. Jeder PC hat einen festen Verbindungscode (Seite \"Remote\"); er \
                      bleibt auch nach einem Neustart gleich. Auf deinem PC unter \"Remote\" -> \"Andere PCs steuern\" \
                      klicken, den PC aus der Liste wählen (oder die IP eintragen), beim ersten Mal den \
-                     Code eingeben und verbinden. Danach merkt sich die App den Code verschlüsselt. \
+                     Code eingeben und verbinden. Am Ziel-PC fragt die App dann, ob sie diesen \
+                     PC \"Einmal erlauben\" oder \"Immer erlauben\" soll. Danach merkt sie sich den Code verschlüsselt. \
                      Am Ziel-PC kann dabei normal weitergearbeitet und die Verbindung jederzeit \
                      getrennt werden. Unter \"Meine PCs\" lassen sich PCs benennen, als Favorit \
-                     markieren und nach Wichtigkeit ordnen.",
+                     markieren und nach Wichtigkeit ordnen. Solange zwei PCs verbunden sind, können sie \
+                     sich im Chat schreiben.",
                     "On the target PC, only Abk-WingetApp has to be open; remote access starts \
                      automatically. Every PC has a fixed connection code (\"Remote\" page); it \
                      stays the same after a restart. On your PC open \"Remote\" -> \"Control other PCs\", pick the \
                      PC from the list (or enter its IP), enter the code the first time and connect. \
+                     The target PC then asks whether to \"Allow once\" or \"Always allow\" this PC. \
                      After that the app remembers the code (encrypted). The target PC can still \
                      be used normally and can disconnect at any time. Under \"My PCs\" you can name \
-                     PCs, mark favorites and sort them by importance.",
+                     PCs, mark favorites and sort them by importance. Two connected PCs can write to each \
+                     other in the chat.",
                 ),
             );
             ui.add_space(8.0);
@@ -139,10 +143,14 @@ impl WingetApp {
                     "Sicherheit: Die Verbindung ist mit TLS 1.3 verschlüsselt. Der Code wird nie \
                      übertragen, beide PCs weisen sich gegenseitig nach, dass sie ihn kennen. Der Haupt-PC \
                      merkt sich das Zertifikat jedes Ziel-PCs (Fingerabdruck) und warnt, falls es sich \
-                     ändert.",
+                     ändert. Umgekehrt erkennt der Ziel-PC jeden Haupt-PC an dessen Zertifikat: Ein neuer PC \
+                     muss dort bestätigt werden. \"Immer erlauben\" lässt sich unter Remote -> Dieser PC \
+                     entziehen.",
                     "Security: the connection is encrypted with TLS 1.3. The code is never sent; both \
                      PCs prove to each other that they know it. The main PC remembers each target PC's \
-                     certificate (fingerprint) and warns if it changes.",
+                     certificate (fingerprint) and warns if it changes. In turn, the target PC recognizes each main \
+                     PC by its certificate: a new PC has to be approved there. \"Always allow\" can be revoked \
+                     under Remote -> This PC.",
                 ),
             );
         });

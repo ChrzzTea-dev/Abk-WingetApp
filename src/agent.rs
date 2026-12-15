@@ -15,21 +15,24 @@
 //!   umgekehrt, dass auch er den Code kennt (gegenseitige Anmeldung).
 //! - Fehlversuche werden pro IP gezählt (5 -> 5 Minuten Sperre) und
 //!   zusätzlich insgesamt (30 in 10 Minuten -> 5 Minuten Sperre für alle).
+//! - Seit 0.8.0 reicht der Code allein nicht: Ein noch unbekannter Haupt-PC
+//!   (erkannt an seinem Zertifikat) muss am Ziel-PC bestätigt werden.
 //! - Es kann immer nur EIN Haupt-PC gleichzeitig verbunden sein.
 //!
 //! Netzwerk-Suche: Auf `Discover` antwortet der Agent auch OHNE Passwort - aber
 //! nur mit Rechnername, Version und Belegt-Status (ebenfalls verschlüsselt).
-//! Steuern kann ihn nur, wer den Code kennt.
+//! Steuern kann ihn nur, wer den Code kennt und hier erlaubt wurde.
 
 use crate::protocol::*;
 use crate::tls;
+use crate::trust::TrustStore;
 use crate::winget::change_lock;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -63,7 +66,14 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Wie oft eine wartende Sitzung prüft, ob sie beendet werden soll. Nötig, weil
 /// ein `shutdown` aus einem anderen Thread ein wartendes Lesen unter Windows
 /// nicht abbricht.
-const SESSION_POLL: Duration = Duration::from_millis(300);
+const SESSION_POLL: Duration = Duration::from_millis(100);
+/// Nach einer Ablehnung nimmt der Ziel-PC von dieser IP so lange keine neue
+/// Anfrage an, damit niemand zum Zustimmen gedrängt werden kann.
+const DENY_PAUSE: Duration = Duration::from_secs(60);
+/// So viele Aufträge dürfen hinter dem laufenden warten.
+const MAX_QUEUED_JOBS: usize = 4;
+/// Zwischenspeicher für ausgehende Nachrichten einer Sitzung.
+const OUTGOING_BUFFER: usize = 256;
 /// Wie oft die Annahme-Schleife prüft, ob der Agent beendet werden soll.
 const ACCEPT_POLL: Duration = Duration::from_millis(150);
 
@@ -90,7 +100,28 @@ pub enum AgentEvent {
         fingerprint: String,
     },
     /// Ein Haupt-PC hat sich erfolgreich angemeldet.
-    Connected { peer: SocketAddr, controller: String },
+    Connected {
+        peer: SocketAddr,
+        controller: String,
+        /// Fingerabdruck des Haupt-PC-Zertifikats.
+        fingerprint: String,
+    },
+    /// Ein noch unbekannter Haupt-PC (mit richtigem Code) bittet um Erlaubnis.
+    /// Antwort über [`AgentHandle::answer_request`].
+    Request {
+        id: u64,
+        peer: SocketAddr,
+        controller: String,
+        fingerprint: String,
+    },
+    /// Die Anfrage ist erledigt (`refused` = Grund, falls es keine Verbindung gibt).
+    RequestClosed {
+        id: u64,
+        peer: SocketAddr,
+        refused: Option<String>,
+    },
+    /// Chat-Nachricht vom Haupt-PC.
+    Chat { text: String },
     /// Die Verbindung zum Haupt-PC ist beendet.
     Disconnected { peer: SocketAddr, reason: String },
     /// Falsches Passwort.
@@ -179,15 +210,30 @@ impl AuthGuard {
     }
 }
 
+/// Die laufende Sitzung mit einem Haupt-PC.
+struct Active {
+    /// Kopie des Sockets, damit er beim Ausschalten sofort getrennt werden kann.
+    raw: TcpStream,
+    fingerprint: String,
+    /// Ausgehende Nachrichten (für den Chat).
+    out: SyncSender<AgentMessage>,
+}
+
 /// Gemeinsamer Zustand aller Verbindungs-Threads eines Agents.
 struct Shared {
     /// Bereits mit [`normalize_password`] vereinheitlicht. Hinter einem Mutex,
     /// damit der Code im Betrieb neu erzeugt werden kann.
     password: Mutex<String>,
     guard: Mutex<AuthGuard>,
-    /// Die aktive Sitzung (Kopie des Sockets, damit sie beim Ausschalten
-    /// sofort getrennt werden kann). `Some` = ein Haupt-PC ist verbunden.
-    session: Mutex<Option<TcpStream>>,
+    /// `Some` = ein Haupt-PC ist verbunden.
+    session: Mutex<Option<Active>>,
+    /// Haupt-PCs, die ohne Nachfrage verbinden dürfen.
+    trusted: Arc<TrustStore>,
+    /// Offene Anfrage: Nummer und Antwort (`None` = noch keine).
+    request: Mutex<Option<(u64, Option<bool>)>>,
+    next_request: AtomicUsize,
+    /// Wann eine Anfrage von dieser IP zuletzt abgelehnt wurde.
+    denied: Mutex<HashMap<IpAddr, Instant>>,
     /// Am Ziel-PC wurde "Trennen" gedrückt (für den richtigen Trennungsgrund).
     ended_here: AtomicBool,
     /// TLS-Konfiguration mit dem Zertifikat dieses PCs.
@@ -226,16 +272,41 @@ impl AgentHandle {
     /// Ein laufender winget-Aufruf wird nicht abgebrochen (das könnte ein
     /// Programm halb installiert zurücklassen), weitere starten aber nicht.
     pub fn disconnect_session(&self) {
-        if let Some(stream) = self.shared.session.lock().unwrap().as_ref() {
+        if let Some(session) = self.shared.session.lock().unwrap().as_ref() {
             self.shared.ended_here.store(true, Ordering::SeqCst);
-            let _ = stream.shutdown(Shutdown::Both);
+            let _ = session.raw.shutdown(Shutdown::Both);
         }
+    }
+
+    /// Ist gerade der Haupt-PC mit diesem Zertifikat verbunden?
+    pub fn is_connected_to(&self, fingerprint: &str) -> bool {
+        let session = self.shared.session.lock().unwrap();
+        session.as_ref().is_some_and(|s| s.fingerprint == fingerprint)
+    }
+
+    /// Beantwortet eine Anfrage. `false` = sie ist schon erledigt.
+    pub fn answer_request(&self, id: u64, allow: bool) -> bool {
+        match self.shared.request.lock().unwrap().as_mut() {
+            Some((open, answer)) if *open == id && answer.is_none() => {
+                *answer = Some(allow);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Schickt dem verbundenen Haupt-PC eine Chat-Nachricht.
+    pub fn send_chat(&self, text: String) -> bool {
+        let session = self.shared.session.lock().unwrap();
+        session
+            .as_ref()
+            .is_some_and(|s| s.out.try_send(AgentMessage::Chat { text }).is_ok())
     }
 
     fn shutdown(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
-        if let Some(stream) = self.shared.session.lock().unwrap().as_ref() {
-            let _ = stream.shutdown(Shutdown::Both);
+        if let Some(session) = self.shared.session.lock().unwrap().as_ref() {
+            let _ = session.raw.shutdown(Shutdown::Both);
         }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -302,8 +373,8 @@ pub fn lan_ip() -> Option<IpAddr> {
 
 /// Startet den Agent im Hintergrund (wird von der App beim Start aufgerufen).
 /// `Err` z. B. wenn der Port schon belegt ist (zweite App-Instanz).
-pub fn start_background(addr: &str, notify: Notify) -> io::Result<AgentHandle> {
-    start_background_with(addr, notify, tls::identity_dir().as_deref())
+pub fn start_background(addr: &str, notify: Notify, trusted: Arc<TrustStore>) -> io::Result<AgentHandle> {
+    start_background_with(addr, notify, trusted, tls::identity_dir().as_deref())
 }
 
 /// Wie [`start_background`], mit frei wählbarem Ordner für das Zertifikat
@@ -311,6 +382,7 @@ pub fn start_background(addr: &str, notify: Notify) -> io::Result<AgentHandle> {
 fn start_background_with(
     addr: &str,
     notify: Notify,
+    trusted: Arc<TrustStore>,
     identity_dir: Option<&std::path::Path>,
 ) -> io::Result<AgentHandle> {
     let sock: SocketAddr = addr.parse().map_err(|_| {
@@ -324,6 +396,10 @@ fn start_background_with(
         password: Mutex::new(normalize_password(&password)),
         guard: Mutex::new(AuthGuard::default()),
         session: Mutex::new(None),
+        trusted,
+        request: Mutex::new(None),
+        next_request: AtomicUsize::new(1),
+        denied: Mutex::new(HashMap::new()),
         ended_here: AtomicBool::new(false),
         tls: tls_config,
         fingerprint: identity.fingerprint.clone(),
@@ -354,9 +430,37 @@ fn start_background_with(
 /// (würde in der Prozessliste auftauchen), sondern aus [`PASSWORD_ENV_VAR`].
 pub fn run_agent_cli(addr: Option<&str>) -> io::Result<()> {
     let addr = addr.unwrap_or(DEFAULT_AGENT_BIND_ADDR);
-    let notify: Notify = Arc::new(print_event);
-    let mut handle = start_background(addr, notify)?;
+    let trusted = Arc::new(TrustStore::load(TrustStore::default_path().as_deref()));
+    // Offene Anfrage, die mit der nächsten Eingabe beantwortet wird.
+    let open: Arc<Mutex<Option<(u64, String, String)>>> = Arc::default();
+    let last = Arc::clone(&open);
+    let notify: Notify = Arc::new(move |event| {
+        match &event {
+            AgentEvent::Request {
+                id,
+                controller,
+                fingerprint,
+                ..
+            } => *last.lock().unwrap() = Some((*id, controller.clone(), fingerprint.clone())),
+            AgentEvent::RequestClosed { .. } => *last.lock().unwrap() = None,
+            _ => {}
+        }
+        print_event(event);
+    });
+    let mut handle = start_background(addr, notify, Arc::clone(&trusted))?;
     println!("(Strg+C oder Fenster schließen zum Beenden)");
+    for line in io::stdin().lines().map_while(Result::ok) {
+        let Some((id, name, fingerprint)) = open.lock().unwrap().take() else {
+            continue;
+        };
+        let answer = line.trim().to_lowercase();
+        let allow = matches!(answer.as_str(), "j" | "i");
+        if handle.answer_request(id, allow) && answer == "i" {
+            if let Err(e) = trusted.add(&fingerprint, &name) {
+                eprintln!("Erlaubnis konnte nicht gespeichert werden: {e}");
+            }
+        }
+    }
     // Läuft, bis der Prozess beendet wird.
     if let Some(t) = handle.thread.take() {
         let _ = t.join();
@@ -399,7 +503,7 @@ fn print_event(event: AgentEvent) {
                 None => println!("➜ Eigene IP mit `ipconfig` nachsehen (IPv4-Adresse)."),
             }
         }
-        AgentEvent::Connected { peer, controller } => {
+        AgentEvent::Connected { peer, controller, .. } => {
             println!("● Verbunden: {controller} ({}) steuert diesen PC.", peer.ip())
         }
         AgentEvent::Disconnected { peer, reason } => {
@@ -415,6 +519,23 @@ fn print_event(event: AgentEvent) {
         AgentEvent::JobFinished { success, .. } => {
             println!("  {}", if success { "✔ fertig" } else { "✘ mit Fehler beendet" })
         }
+        AgentEvent::Request {
+            peer,
+            controller,
+            fingerprint,
+            ..
+        } => println!(
+            "? {controller} ({}, Zertifikat {}) möchte diesen PC steuern.\n  \
+             j = einmal erlauben, i = immer erlauben, n = ablehnen (mit Enter bestätigen)",
+            peer.ip(),
+            tls::short_fingerprint(&fingerprint)
+        ),
+        AgentEvent::RequestClosed { refused, .. } => {
+            if let Some(reason) = refused {
+                println!("✘ Keine Verbindung: {reason}");
+            }
+        }
+        AgentEvent::Chat { text } => println!("  Nachricht: {text}"),
         AgentEvent::Stopped => println!("Agent beendet."),
     }
 }
@@ -464,10 +585,6 @@ fn serve(listener: TcpListener, shared: Arc<Shared>) {
         }
     }
     (shared.notify)(AgentEvent::Stopped);
-}
-
-fn is_timeout(e: &io::Error) -> bool {
-    matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
 }
 
 /// Gibt den "Anmeldung läuft"-Platz genau einmal wieder frei.
@@ -534,7 +651,8 @@ fn handle_connection(stream: TcpStream, peer: SocketAddr, shared: &Shared) -> io
     }
 
     let raw = stream.try_clone()?; // zum sofortigen Trennen beim Ausschalten
-    let mut conn: Conn = BufReader::new(tls::accept(stream, Arc::clone(&shared.tls))?);
+    let (tls, controller_fp) = tls::accept(stream, Arc::clone(&shared.tls))?;
+    let mut conn: Conn = BufReader::new(tls);
 
     let (controller_name, client_nonce) = match read_msg::<_, ClientMessage>(&mut conn)? {
         Some(ClientMessage::Hello {
@@ -636,37 +754,58 @@ fn handle_connection(stream: TcpStream, peer: SocketAddr, shared: &Shared) -> io
     }
     shared.guard.lock().unwrap().record_success(peer.ip());
 
+    let controller = controller_name
+        .and_then(|n| clean_text(&n, 64))
+        .unwrap_or_else(|| peer.ip().to_string());
+    let refuse = |conn: &mut Conn, reason: &str| {
+        let _ = send(conn, &AgentMessage::Error { message: reason.into() });
+        close(conn);
+    };
+    let Some(controller_fp) = controller_fp else {
+        refuse(&mut conn, "Der Haupt-PC hat sich nicht mit einem Zertifikat ausgewiesen.");
+        return Ok(());
+    };
+    // Nachfragen nur, wenn die Verbindung danach auch möglich ist.
+    let free = shared.session.lock().unwrap().is_none();
+    if free && !shared.trusted.contains(&controller_fp) {
+        slot.release();
+        if let Err(reason) = ask_approval(&mut conn, shared, peer, &controller, &controller_fp) {
+            refuse(&mut conn, &reason);
+            return Ok(());
+        }
+    }
+    let (out, outgoing) = mpsc::sync_channel(OUTGOING_BUFFER);
+
     // Nur EIN Haupt-PC gleichzeitig.
     {
         let mut session = shared.session.lock().unwrap();
         if session.is_some() || shared.stop.load(Ordering::SeqCst) {
             let reason = "Dieser PC wird bereits von einem anderen PC ferngesteuert.";
-            let _ = send(
-                &mut conn,
-                &AgentMessage::Error {
-                    message: reason.into(),
-                },
-            );
-            close(&mut conn);
+            refuse(&mut conn, reason);
             (shared.notify)(AgentEvent::Refused {
                 peer,
                 reason: reason.into(),
             });
             return Ok(());
         }
-        *session = Some(raw.try_clone()?);
+        *session = Some(Active {
+            raw: raw.try_clone()?,
+            fingerprint: controller_fp.clone(),
+            out: out.clone(),
+        });
         shared.ended_here.store(false, Ordering::SeqCst);
     }
     slot.release();
 
-    let controller = controller_name
-        .filter(|n| !n.trim().is_empty())
-        .unwrap_or_else(|| peer.ip().to_string());
     let proof = compute_agent_proof(&password, &client_nonce, &nonce, &shared.fingerprint);
     let reason = match start_session(&mut conn, proof) {
         Ok(()) => {
-            (shared.notify)(AgentEvent::Connected { peer, controller });
-            session_loop(&mut conn, shared)
+            (shared.notify)(AgentEvent::Connected {
+                peer,
+                controller,
+                fingerprint: controller_fp,
+            });
+            session_loop(&mut conn, shared, out, outgoing)
         }
         Err(e) => format!("Verbindungsfehler: {e}"),
     };
@@ -725,73 +864,177 @@ fn local_hostname() -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-/// Wartet auf die nächste Nachricht und sieht dabei regelmäßig nach, ob die
-/// Sitzung beendet werden soll (dann `Ok(None)`). Halb gelesene Nachrichten
-/// gehen dabei nicht verloren.
-fn next_message(conn: &mut Conn, shared: &Shared) -> io::Result<Option<ClientMessage>> {
+/// Fragt am Ziel-PC nach, ob dieser Haupt-PC steuern darf, und wartet auf die
+/// Antwort. `Err` = Grund für die Absage (geht auch an den Haupt-PC).
+fn ask_approval(
+    conn: &mut Conn,
+    shared: &Shared,
+    peer: SocketAddr,
+    controller: &str,
+    fingerprint: &str,
+) -> Result<(), String> {
+    let recently_denied = shared
+        .denied
+        .lock()
+        .unwrap()
+        .get(&peer.ip())
+        .is_some_and(|at| at.elapsed() < DENY_PAUSE);
+    if recently_denied {
+        return Err("Die letzte Anfrage wurde am Ziel-PC abgelehnt. Bitte eine Minute warten.".into());
+    }
+    let id = shared.next_request.fetch_add(1, Ordering::SeqCst) as u64;
+    {
+        let mut request = shared.request.lock().unwrap();
+        if request.is_some() {
+            return Err("Am Ziel-PC wartet schon eine andere Anfrage. Bitte gleich noch einmal versuchen.".into());
+        }
+        *request = Some((id, None));
+    }
+    (shared.notify)(AgentEvent::Request {
+        id,
+        peer,
+        controller: controller.to_string(),
+        fingerprint: fingerprint.to_string(),
+    });
+    let result = wait_for_answer(conn, shared, peer);
+    *shared.request.lock().unwrap() = None;
+    (shared.notify)(AgentEvent::RequestClosed {
+        id,
+        peer,
+        refused: result.as_ref().err().cloned(),
+    });
+    result
+}
+
+fn wait_for_answer(conn: &mut Conn, shared: &Shared, peer: SocketAddr) -> Result<(), String> {
+    let lost = |e: io::Error| format!("Verbindung abgebrochen: {e}");
+    conn.get_ref().sock.set_read_timeout(Some(SESSION_POLL)).map_err(lost)?;
+    send(conn, &AgentMessage::ApprovalNeeded).map_err(lost)?;
     let started = Instant::now();
-    let mut line: Vec<u8> = Vec::new();
+    let mut lines = tls::LineReader::default();
     loop {
-        if shared.stop.load(Ordering::SeqCst) || shared.ended_here.load(Ordering::SeqCst) {
-            return Ok(None);
+        if shared.stop.load(Ordering::SeqCst) {
+            return Err("Fernzugriff wurde auf dem Ziel-PC ausgeschaltet.".into());
         }
-        let data = match conn.fill_buf() {
-            Ok(data) => data,
-            Err(e) if is_timeout(&e) && started.elapsed() < IDLE_TIMEOUT => continue,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        };
-        if data.is_empty() {
-            return Ok(None);
+        match *shared.request.lock().unwrap() {
+            Some((_, Some(true))) => return Ok(()),
+            Some((_, Some(false))) => {
+                let mut denied = shared.denied.lock().unwrap();
+                denied.retain(|_, at| at.elapsed() < DENY_PAUSE);
+                denied.insert(peer.ip(), Instant::now());
+                return Err("Die Anfrage wurde am Ziel-PC abgelehnt.".into());
+            }
+            _ => {}
         }
-        let end = data.iter().position(|b| *b == b'\n');
-        let used = end.map_or(data.len(), |i| i + 1);
-        line.extend_from_slice(&data[..used]);
-        conn.consume(used);
-        if end.is_some() || line.len() > MAX_MESSAGE_BYTES {
-            // Größe und Inhalt prüft `read_msg` wie bisher.
-            return read_msg(&mut line.as_slice());
+        if started.elapsed() >= APPROVAL_TIMEOUT {
+            return Err("Am Ziel-PC hat niemand auf die Anfrage geantwortet.".into());
+        }
+        // Der Haupt-PC schweigt, bis die Antwort da ist. Kommt doch etwas oder
+        // ist die Leitung zu, gilt die Anfrage als zurückgezogen.
+        if !matches!(lines.poll_line(conn, MAX_MESSAGE_BYTES), Ok(tls::Polled::Pending)) {
+            return Err("Der Haupt-PC hat die Anfrage zurückgezogen.".into());
         }
     }
 }
 
 /// Läuft, solange der Haupt-PC verbunden ist. Liefert den Trennungsgrund.
-fn session_loop(conn: &mut Conn, shared: &Shared) -> String {
-    loop {
-        let msg = match next_message(conn, shared) {
-            _ if shared.stop.load(Ordering::SeqCst) => {
-                return "Fernzugriff wurde auf dem Ziel-PC ausgeschaltet.".into()
+///
+/// Aufträge laufen in einem eigenen Thread, damit währenddessen weiter
+/// Nachrichten (Chat, Ping) ankommen. Dieser Thread hier besitzt als einziger
+/// die Verbindung; alles Ausgehende kommt über `outgoing`.
+fn session_loop(
+    conn: &mut Conn,
+    shared: &Shared,
+    out: SyncSender<AgentMessage>,
+    outgoing: Receiver<AgentMessage>,
+) -> String {
+    std::thread::scope(|scope| {
+        let (job_tx, job_rx) = mpsc::sync_channel::<(u64, RemoteCommand)>(MAX_QUEUED_JOBS);
+        scope.spawn(move || {
+            // Nach dem Trennen schlägt das Senden fehl, dann startet kein
+            // weiterer Schritt mehr.
+            let send = |msg: AgentMessage| {
+                if shared.stop.load(Ordering::SeqCst) || shared.ended_here.load(Ordering::SeqCst) {
+                    return Err(io::Error::from(io::ErrorKind::ConnectionAborted));
+                }
+                out.send(msg)
+                    .map_err(|_| io::Error::from(io::ErrorKind::ConnectionAborted))
+            };
+            for (job, command) in job_rx {
+                if run_job(job, &command, &send, &shared.notify).is_err() {
+                    break;
+                }
             }
-            // Nach "Trennen" nichts mehr ausführen, auch wenn noch etwas ankam.
-            _ if shared.ended_here.load(Ordering::SeqCst) => return "An diesem PC getrennt.".into(),
-            Ok(Some(m)) => m,
-            Ok(None) => return "Haupt-PC hat die Verbindung getrennt.".into(),
-            Err(e) if is_timeout(&e) => {
+        });
+        let reason = exchange(conn, shared, &outgoing, &job_tx);
+        drop(outgoing);
+        drop(job_tx);
+        // Dem Haupt-PC sofort Bescheid geben. Das Ende von `scope` wartet dann
+        // noch, bis ein laufender winget-Schritt fertig ist.
+        close(conn);
+        reason
+    })
+}
+
+/// Sendet und empfängt, bis die Sitzung endet.
+fn exchange(
+    conn: &mut Conn,
+    shared: &Shared,
+    outgoing: &Receiver<AgentMessage>,
+    jobs: &SyncSender<(u64, RemoteCommand)>,
+) -> String {
+    let mut lines = tls::LineReader::default();
+    let mut last_heard = Instant::now();
+    loop {
+        if shared.stop.load(Ordering::SeqCst) {
+            return "Fernzugriff wurde auf dem Ziel-PC ausgeschaltet.".into();
+        }
+        if shared.ended_here.load(Ordering::SeqCst) {
+            return "An diesem PC getrennt.".into();
+        }
+        while let Ok(msg) = outgoing.try_recv() {
+            if let Err(e) = send(conn, &msg) {
+                return format!("Verbindung abgebrochen: {e}");
+            }
+        }
+        let line = match lines.poll_line(conn, MAX_MESSAGE_BYTES) {
+            Ok(tls::Polled::Line(line)) => line,
+            Ok(tls::Polled::Pending) if last_heard.elapsed() < IDLE_TIMEOUT => continue,
+            Ok(tls::Polled::Pending) => {
                 return format!(
                     "Haupt-PC hat sich {} Sekunden lang nicht gemeldet.",
                     IDLE_TIMEOUT.as_secs()
                 )
             }
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                return "Haupt-PC hat die Verbindung getrennt.".into()
-            }
-            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                let _ = send(
-                    conn,
-                    &AgentMessage::Error {
-                        message: format!("Ungültige Nachricht: {e}"),
-                    },
-                );
-                return format!("Ungültige Nachricht: {e}");
-            }
+            Ok(tls::Polled::Closed) => return "Haupt-PC hat die Verbindung getrennt.".into(),
             Err(e) => return format!("Verbindung abgebrochen: {e}"),
         };
-
-        let result = match msg {
-            ClientMessage::Ping => send(conn, &AgentMessage::Pong),
-            ClientMessage::Hello { .. } => Ok(()), // doppeltes Hello ignorieren
-            ClientMessage::Discover => Ok(()),     // nach dem Handshake unbedeutend
-            ClientMessage::Auth { .. } => {
+        last_heard = Instant::now();
+        // Nach "Trennen" nichts mehr ausführen, auch wenn noch etwas ankam.
+        if shared.ended_here.load(Ordering::SeqCst) {
+            return "An diesem PC getrennt.".into();
+        }
+        let result = match serde_json::from_str::<ClientMessage>(line.trim_end()) {
+            Ok(ClientMessage::Ping) => send(conn, &AgentMessage::Pong),
+            Ok(ClientMessage::Chat { text }) => {
+                if let Some(text) = clean_chat(&text) {
+                    (shared.notify)(AgentEvent::Chat { text });
+                }
+                Ok(())
+            }
+            Ok(ClientMessage::Run { job, command }) => match jobs.try_send((job, command)) {
+                Ok(()) => Ok(()),
+                Err(_) => send(
+                    conn,
+                    &AgentMessage::Rejected {
+                        job,
+                        reason: "Es warten schon zu viele Aufträge.".into(),
+                    },
+                ),
+            },
+            // Doppeltes Hello und Suche sind nach der Anmeldung unbedeutend.
+            Ok(ClientMessage::Hello { .. } | ClientMessage::Discover) => Ok(()),
+            Ok(ClientMessage::Auth { .. }) => {
                 let _ = send(
                     conn,
                     &AgentMessage::Error {
@@ -800,8 +1043,10 @@ fn session_loop(conn: &mut Conn, shared: &Shared) -> String {
                 );
                 return "Protokollfehler (Auth nach Handshake).".into();
             }
-            ClientMessage::Run { job, command } => {
-                run_job(job, &command, conn.get_mut(), &shared.notify)
+            Err(e) => {
+                let message = format!("Ungültige Nachricht: {e}");
+                let _ = send(conn, &AgentMessage::Error { message: message.clone() });
+                return message;
             }
         };
         if let Err(e) = result {
@@ -811,16 +1056,16 @@ fn session_loop(conn: &mut Conn, shared: &Shared) -> String {
 }
 
 /// Führt einen Job aus und streamt die Ausgabe zurück.
-fn run_job<W: Write>(
+fn run_job(
     job: u64,
     command: &RemoteCommand,
-    out: &mut W,
+    out: &dyn Fn(AgentMessage) -> io::Result<()>,
     notify: &Notify,
 ) -> io::Result<()> {
     let invocations = match command.to_invocations() {
         Ok(list) => list,
         Err(reason) => {
-            return write_msg(out, &AgentMessage::Rejected { job, reason });
+            return out(AgentMessage::Rejected { job, reason });
         }
     };
 
@@ -839,26 +1084,20 @@ fn run_job<W: Write>(
         // der Schritt startet gar nicht mehr.
         let _lock = command.changes_packages().then(|| {
             change_lock(|| {
-                let _ = write_msg(
-                    out,
-                    &AgentMessage::Line {
+                let _ = out(AgentMessage::Line {
                         job,
                         text: format!("{WAIT_PREFIX}Wartet, bis der laufende Auftrag am Ziel-PC fertig ist ..."),
                     },
                 );
             })
         });
-        write_msg(
-            out,
-            &AgentMessage::Started {
+        out(AgentMessage::Started {
                 job,
                 display: format!("$ {display}"),
             },
         )?;
         let (ok, code) = run_invocation(&program, &args, job, out)?;
-        write_msg(
-            out,
-            &AgentMessage::StepFinished {
+        out(AgentMessage::StepFinished {
                 job,
                 index,
                 success: ok,
@@ -872,9 +1111,7 @@ fn run_job<W: Write>(
         success: all_ok,
         changed: command.changes_packages(),
     });
-    write_msg(
-        out,
-        &AgentMessage::Finished {
+    out(AgentMessage::Finished {
             job,
             success: all_ok,
             exit_code: last_code,
@@ -886,11 +1123,11 @@ fn run_job<W: Write>(
 /// weiter. Läuft der Prozess weiter, obwohl der Haupt-PC weg ist, wird die
 /// Ausgabe verworfen statt den Prozess zu blockieren; der Fehler wird erst
 /// nach dem Ende gemeldet.
-fn run_invocation<W: Write>(
+fn run_invocation(
     program: &str,
     args: &[String],
     job: u64,
-    out: &mut W,
+    out: &dyn Fn(AgentMessage) -> io::Result<()>,
 ) -> io::Result<(bool, Option<i32>)> {
     let mut cmd = Command::new(program);
     cmd.args(args)
@@ -906,9 +1143,7 @@ fn run_invocation<W: Write>(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            write_msg(
-                out,
-                &AgentMessage::Line {
+            out(AgentMessage::Line {
                     job,
                     text: format!("Fehler beim Starten von {program}: {e}"),
                 },
@@ -930,7 +1165,7 @@ fn run_invocation<W: Write>(
     let mut write_error: Option<io::Error> = None;
     for text in rx {
         if write_error.is_none() {
-            if let Err(e) = write_msg(out, &AgentMessage::Line { job, text }) {
+            if let Err(e) = out(AgentMessage::Line { job, text }) {
                 write_error = Some(e);
             }
         }
@@ -1015,6 +1250,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Die Netzwerk-Tests setzen Umgebungsvariablen und laufen deshalb nacheinander.
+    static ENV: Mutex<()> = Mutex::new(());
+
+    /// Zertifikat des Test-Haupt-PCs (im Test-Agent schon dauerhaft erlaubt).
+    fn me() -> &'static tls::AgentIdentity {
+        static ME: std::sync::OnceLock<tls::AgentIdentity> = std::sync::OnceLock::new();
+        ME.get_or_init(|| tls::AgentIdentity::generate().unwrap())
+    }
+
     /// Startet einen Test-Agent auf einem freien Port und sammelt Ereignisse.
     fn spawn_test_agent(
         password: &str,
@@ -1025,7 +1269,8 @@ mod tests {
         let notify: Notify = Arc::new(move |e| {
             let _ = tx.lock().unwrap().send(e);
         });
-        let handle = start_background_with("127.0.0.1:0", notify, None).unwrap();
+        let handle = start_background_with("127.0.0.1:0", notify, Arc::default(), None).unwrap();
+        handle.shared.trusted.add(&me().fingerprint, "HAUPT-PC").unwrap();
         let (addr, fp) = match rx.recv().unwrap() {
             AgentEvent::Listening { addr, fingerprint, .. } => (addr, fingerprint),
             other => panic!("unerwartet: {other:?}"),
@@ -1041,11 +1286,11 @@ mod tests {
     }
 
     impl Client {
-        fn connect(addr: SocketAddr) -> Self {
+        fn connect(addr: SocketAddr, identity: Option<&tls::AgentIdentity>) -> Self {
             let tcp = TcpStream::connect(addr).unwrap();
             tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
             let raw = tcp.try_clone().unwrap();
-            let (tls, fingerprint) = tls::connect(tcp).unwrap();
+            let (tls, fingerprint) = tls::connect(tcp, identity).unwrap();
             Self {
                 conn: BufReader::new(tls),
                 raw,
@@ -1074,7 +1319,11 @@ mod tests {
 
     /// Anmeldung wie der Haupt-PC; prüft bei Erfolg auch den Gegen-Nachweis.
     fn login(addr: SocketAddr, password: &str) -> (Client, AgentMessage) {
-        let mut c = Client::connect(addr);
+        login_as(addr, password, Some(me()))
+    }
+
+    fn login_as(addr: SocketAddr, password: &str, identity: Option<&tls::AgentIdentity>) -> (Client, AgentMessage) {
+        let mut c = Client::connect(addr, identity);
         let (cn, nonce) = c.hello(Some("HAUPT-PC"));
         let response = compute_auth_response(password, &cn, &nonce, &c.fingerprint);
         c.send(&ClientMessage::Auth { response });
@@ -1091,7 +1340,7 @@ mod tests {
 
     /// Netzwerk-Suche: fragt ohne Passwort nach Name, Version und Belegt-Status.
     fn discover(addr: SocketAddr) -> AgentMessage {
-        let mut c = Client::connect(addr);
+        let mut c = Client::connect(addr, None);
         c.hello(None);
         c.send(&ClientMessage::Discover);
         c.recv().unwrap().unwrap()
@@ -1138,8 +1387,8 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
             let (tcp, _) = listener.accept().unwrap();
-            let mut victim = BufReader::new(tls::accept(tcp, config).unwrap());
-            let (up, _) = tls::connect(TcpStream::connect(target).unwrap()).unwrap();
+            let mut victim = BufReader::new(tls::accept(tcp, config).unwrap().0);
+            let (up, _) = tls::connect(TcpStream::connect(target).unwrap(), Some(me())).unwrap();
             let mut upstream = BufReader::new(up);
             // Hello -> Challenge <- Auth -> Antwort <-
             for to_agent in [true, false, true, false] {
@@ -1179,11 +1428,10 @@ mod tests {
     }
 
     /// "Trennen" am Ziel-PC, während ein Auftrag noch auf einen anderen wartet:
-    /// Er darf danach nicht mehr starten. (Nur Windows, weil der große Test
-    /// darunter unter Unix dieselben Umgebungsvariablen benutzt.)
-    #[cfg(windows)]
+    /// Er darf danach nicht mehr starten.
     #[test]
     fn target_pc_can_end_the_session() {
+        let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
         // Gibt es nicht - so kann der Test nie ein echtes winget aufrufen.
         std::env::set_var("WINGET_PROGRAM", "abk-test-kein-programm");
         let pw = "richtig-und-lang";
@@ -1254,16 +1502,26 @@ mod tests {
         std::env::remove_var(PASSWORD_ENV_VAR);
     }
 
-    /// Alle Netzwerk-Tests in einem, weil sie Umgebungsvariablen setzen
-    /// (parallele Tests würden sich sonst gegenseitig stören).
-    #[cfg(unix)]
+    /// Programm, das nur seine Argumente ausgibt, statt winget aufzurufen.
+    fn echo_program() -> String {
+        if cfg!(windows) {
+            let path = std::env::temp_dir().join(format!("abk-echo-{}.cmd", std::process::id()));
+            std::fs::write(&path, "@echo %*\r\n").unwrap();
+            path.to_string_lossy().into_owned()
+        } else {
+            "echo".into()
+        }
+    }
+
     #[test]
     fn agent_end_to_end() {
-        std::env::set_var("WINGET_PROGRAM", "echo");
+        let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let echo = echo_program();
+        std::env::set_var("WINGET_PROGRAM", &echo);
 
         // Zu kurzes eigenes Passwort: Agent startet gar nicht erst.
         std::env::set_var(PASSWORD_ENV_VAR, "hallo12345");
-        let err = start_background_with("127.0.0.1:0", Arc::new(|_| {}), None)
+        let err = start_background_with("127.0.0.1:0", Arc::new(|_| {}), Arc::default(), None)
             .err()
             .expect("kurzes Passwort muss abgelehnt werden");
         assert!(err.to_string().contains("mindestens 12"), "{err}");
@@ -1416,6 +1674,108 @@ mod tests {
         // 7) Ausschalten trennt die laufende Sitzung sofort.
         drop(handle);
         assert!(matches!(c3.recv(), Ok(None) | Err(_)));
+        std::env::remove_var(PASSWORD_ENV_VAR);
+        if cfg!(windows) {
+            let _ = std::fs::remove_file(echo);
+        }
+    }
+
+    #[test]
+    fn unknown_controller_needs_approval() {
+        let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let pw = "richtig-und-lang";
+        let (handle, addr, _, events) = spawn_test_agent(pw);
+        let next = || events.recv_timeout(Duration::from_secs(10)).unwrap();
+        let stranger = tls::AgentIdentity::generate().unwrap();
+
+        // Ohne Zertifikat hilft auch der richtige Code nicht.
+        let (_c, answer) = login_as(addr, pw, None);
+        assert!(matches!(answer, AgentMessage::Error { .. }), "{answer:?}");
+        // Mit falschem Code wird am Ziel-PC gar nicht erst gefragt.
+        let (_c, answer) = login_as(addr, "falsch", Some(&stranger));
+        assert!(matches!(answer, AgentMessage::AuthFailed { .. }));
+        assert!(matches!(next(), AgentEvent::AuthFailed { .. }));
+
+        let ask = || {
+            let (c, answer) = login_as(addr, pw, Some(&stranger));
+            assert!(matches!(answer, AgentMessage::ApprovalNeeded), "{answer:?}");
+            match next() {
+                AgentEvent::Request { id, fingerprint, .. } => {
+                    assert_eq!(fingerprint, stranger.fingerprint);
+                    (c, id)
+                }
+                other => panic!("unerwartet: {other:?}"),
+            }
+        };
+
+        // Haupt-PC bricht ab: Anfrage verschwindet, späte Zustimmung zählt nicht.
+        let (c, id) = ask();
+        drop(c);
+        assert!(matches!(next(), AgentEvent::RequestClosed { refused: Some(_), .. }));
+        assert!(!handle.answer_request(id, true));
+
+        // Einmal erlauben: verbindet, wird aber nicht gemerkt.
+        let (mut c, id) = ask();
+        // Solange niemand zugestimmt hat, wird kein Befehl angenommen.
+        assert!(!handle.send_chat("zu früh".into()));
+        assert!(handle.answer_request(id, true));
+        assert!(!handle.answer_request(id, false), "nur eine Antwort zählt");
+        assert!(matches!(c.recv().unwrap().unwrap(), AgentMessage::Hello { .. }));
+        assert!(matches!(next(), AgentEvent::RequestClosed { refused: None, .. }));
+        assert!(matches!(next(), AgentEvent::Connected { .. }));
+        assert!(handle.is_connected_to(&stranger.fingerprint));
+
+        // Chat in beide Richtungen, auch während ein Auftrag läuft bzw. wartet.
+        let local_change = change_lock(|| {});
+        std::env::set_var("WINGET_PROGRAM", "abk-test-kein-programm");
+        c.send(&ClientMessage::Run {
+            job: 1,
+            command: RemoteCommand::Install { id: "A.B".into() },
+        });
+        assert!(matches!(next(), AgentEvent::JobStarted { .. }));
+        assert!(matches!(c.recv().unwrap().unwrap(), AgentMessage::Line { .. }));
+        c.send(&ClientMessage::Chat { text: " Hallo\n".into() });
+        match next() {
+            AgentEvent::Chat { text } => assert_eq!(text, "Hallo"),
+            other => panic!("unerwartet: {other:?}"),
+        }
+        assert!(handle.send_chat("Moin".into()));
+        match c.recv().unwrap().unwrap() {
+            AgentMessage::Chat { text } => assert_eq!(text, "Moin"),
+            other => panic!("unerwartet: {other:?}"),
+        }
+        drop(local_change);
+        assert!(matches!(next(), AgentEvent::JobFinished { .. }));
+        drop(c);
+        assert!(matches!(next(), AgentEvent::Disconnected { .. }));
+
+        // Ein Befehl statt Warten gilt als Abbruch und läuft nie.
+        let (mut c, _) = ask();
+        c.send(&ClientMessage::Run {
+            job: 1,
+            command: RemoteCommand::Version,
+        });
+        assert!(matches!(next(), AgentEvent::RequestClosed { refused: Some(_), .. }));
+
+        // Immer erlauben: ab jetzt ohne Nachfrage; nach dem Entziehen wieder mit.
+        handle.shared.trusted.add(&stranger.fingerprint, "X").unwrap();
+        let (c, answer) = login_as(addr, pw, Some(&stranger));
+        assert!(matches!(answer, AgentMessage::Hello { .. }));
+        assert!(matches!(next(), AgentEvent::Connected { .. }));
+        drop(c);
+        assert!(matches!(next(), AgentEvent::Disconnected { .. }));
+        handle.shared.trusted.remove(&stranger.fingerprint).unwrap();
+
+        // Ablehnen: Absage, und eine Weile keine neue Anfrage.
+        let (mut c, id) = ask();
+        assert!(handle.answer_request(id, false));
+        match c.recv().unwrap().unwrap() {
+            AgentMessage::Error { message } => assert!(message.contains("abgelehnt"), "{message}"),
+            other => panic!("unerwartet: {other:?}"),
+        }
+        assert!(matches!(next(), AgentEvent::RequestClosed { refused: Some(_), .. }));
+        let (_c, answer) = login_as(addr, pw, Some(&stranger));
+        assert!(matches!(answer, AgentMessage::Error { .. }), "{answer:?}");
         std::env::remove_var(PASSWORD_ENV_VAR);
     }
 }

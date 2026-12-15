@@ -12,14 +12,19 @@
 //!   in der Mitte, der sein eigenes Zertifikat vorzeigt, kann eine abgefangene
 //!   Anmeldung daher nicht an den echten Ziel-PC weiterreichen.
 //!
+//! - Seit 0.8.0 zeigt auch der Haupt-PC ein Zertifikat (dasselbe, mit dem er
+//!   selbst erreichbar ist). Der Ziel-PC erkennt ihn daran wieder ("Immer
+//!   erlauben", siehe `trust.rs`). Nur die Netzwerk-Suche bleibt ohne.
+//!
 //! Kryptografie: rustls mit dem "ring"-Anbieter, nur TLS 1.3.
 
 use crate::protocol::{app_data_dir, hex_encode, open_secret, seal_secret};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::{
-    ClientConfig, ClientConnection, DigitallySignedStruct, ServerConfig, ServerConnection,
+    ClientConfig, ClientConnection, DigitallySignedStruct, DistinguishedName, ServerConfig, ServerConnection,
     SignatureScheme, StreamOwned,
 };
 use sha2::{Digest, Sha256};
@@ -127,14 +132,21 @@ impl AgentIdentity {
 
     /// TLS-Server-Konfiguration: nur TLS 1.3, dieses Zertifikat.
     pub fn server_config(&self) -> io::Result<Arc<ServerConfig>> {
-        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key_der.clone()));
         let config = ServerConfig::builder_with_provider(provider())
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(tls_err)?
-            .with_no_client_auth()
-            .with_single_cert(vec![CertificateDer::from(self.cert_der.clone())], key)
+            .with_client_cert_verifier(Arc::new(PinningVerifier { provider: provider() }))
+            .with_single_cert(self.chain(), self.key())
             .map_err(tls_err)?;
         Ok(Arc::new(config))
+    }
+
+    fn chain(&self) -> Vec<CertificateDer<'static>> {
+        vec![CertificateDer::from(self.cert_der.clone())]
+    }
+
+    fn key(&self) -> PrivateKeyDer<'static> {
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key_der.clone()))
     }
 }
 
@@ -151,13 +163,14 @@ pub fn identity_dir() -> Option<PathBuf> {
 
 /// Nimmt eine Verbindung als TLS-Server an (Handshake mit dem Zeitlimit, das
 /// am Socket gesetzt ist).
-pub fn accept(tcp: TcpStream, config: Arc<ServerConfig>) -> io::Result<ServerTls> {
+pub fn accept(tcp: TcpStream, config: Arc<ServerConfig>) -> io::Result<(ServerTls, Option<String>)> {
     let conn = ServerConnection::new(config).map_err(tls_err)?;
     let mut tls = StreamOwned::new(conn, tcp);
     while tls.conn.is_handshaking() {
         tls.conn.complete_io(&mut tls.sock)?;
     }
-    Ok(tls)
+    let peer = peer_fingerprint(tls.conn.peer_certificates());
+    Ok((tls, peer))
 }
 
 // ---------------------------------------------------------------------------
@@ -220,31 +233,80 @@ impl ServerCertVerifier for PinningVerifier {
     }
 }
 
-fn client_config() -> io::Result<Arc<ClientConfig>> {
+/// Der Ziel-PC nimmt jedes Haupt-PC-Zertifikat an, prüft aber, dass die
+/// Gegenseite den privaten Schlüssel dazu besitzt. Ob er ihm vertraut,
+/// entscheidet danach der Agent am Fingerabdruck.
+impl ClientCertVerifier for PinningVerifier {
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+
+    /// Ohne Zertifikat kommen die Netzwerk-Suche und ältere Versionen; sie
+    /// erhalten so eine verständliche Antwort, können aber nichts steuern.
+    fn client_auth_mandatory(&self) -> bool {
+        false
+    }
+
+    fn verify_client_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        Ok(ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        ServerCertVerifier::verify_tls12_signature(self, message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        ServerCertVerifier::verify_tls13_signature(self, message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        ServerCertVerifier::supported_verify_schemes(self)
+    }
+}
+
+fn peer_fingerprint(certs: Option<&[CertificateDer<'_>]>) -> Option<String> {
+    certs?.first().map(|cert| fingerprint(cert.as_ref()))
+}
+
+fn client_config(identity: Option<&AgentIdentity>) -> io::Result<Arc<ClientConfig>> {
     let provider = provider();
-    let config = ClientConfig::builder_with_provider(Arc::clone(&provider))
+    let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(tls_err)?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(PinningVerifier { provider }))
-        .with_no_client_auth();
+        .with_custom_certificate_verifier(Arc::new(PinningVerifier { provider }));
+    let config = match identity {
+        Some(me) => builder.with_client_auth_cert(me.chain(), me.key()).map_err(tls_err)?,
+        None => builder.with_no_client_auth(),
+    };
     Ok(Arc::new(config))
 }
 
 /// Baut die TLS-Verbindung auf und liefert sie zusammen mit dem
 /// Fingerabdruck des Zertifikats, das der Ziel-PC vorgezeigt hat.
-pub fn connect(tcp: TcpStream) -> io::Result<(ClientTls, String)> {
+pub fn connect(tcp: TcpStream, identity: Option<&AgentIdentity>) -> io::Result<(ClientTls, String)> {
     let name = ServerName::try_from(TLS_SERVER_NAME).map_err(tls_err)?;
-    let conn = ClientConnection::new(client_config()?, name).map_err(tls_err)?;
+    let conn = ClientConnection::new(client_config(identity)?, name).map_err(tls_err)?;
     let mut tls = StreamOwned::new(conn, tcp);
     while tls.conn.is_handshaking() {
         tls.conn.complete_io(&mut tls.sock)?;
     }
-    let fp = tls
-        .conn
-        .peer_certificates()
-        .and_then(|certs| certs.first())
-        .map(|cert| fingerprint(cert.as_ref()))
+    let fp = peer_fingerprint(tls.conn.peer_certificates())
         .ok_or_else(|| tls_err("kein Zertifikat erhalten"))?;
     Ok((tls, fp))
 }
@@ -331,12 +393,15 @@ mod tests {
     fn tls_roundtrip_reports_fingerprint_and_encrypts() {
         let identity = AgentIdentity::generate().unwrap();
         let expected = identity.fingerprint.clone();
+        let client = AgentIdentity::generate().unwrap();
+        let client_fp = client.fingerprint.clone();
         let config = identity.server_config().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let (tcp, _) = listener.accept().unwrap();
-            let mut tls = accept(tcp, config).unwrap();
+            let (mut tls, peer) = accept(tcp, config).unwrap();
+            assert_eq!(peer, Some(client_fp));
             let mut reader = LineReader::default();
             let line = loop {
                 if let Polled::Line(l) = reader.poll_line(&mut tls, 1024).unwrap() {
@@ -346,7 +411,7 @@ mod tests {
             tls.write_all(line.to_uppercase().as_bytes()).unwrap();
             tls.flush().unwrap();
         });
-        let (mut tls, fp) = connect(TcpStream::connect(addr).unwrap()).unwrap();
+        let (mut tls, fp) = connect(TcpStream::connect(addr).unwrap(), Some(&client)).unwrap();
         assert_eq!(fp, expected);
         tls.write_all(b"geheimer inhalt\n").unwrap();
         tls.flush().unwrap();

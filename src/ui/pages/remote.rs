@@ -45,8 +45,8 @@ impl WingetApp {
                 p,
                 self.t("Fernzugriff erlauben", "Allow remote access"),
                 self.t(
-                    "Ein anderer PC im Netzwerk kann diesen PC mit dem Verbindungscode steuern.",
-                    "Another PC on the network can control this PC with the connection code.",
+                    "Ein anderer PC im Netzwerk kann diesen PC mit dem Verbindungscode steuern. Neue PCs musst du hier bestätigen.",
+                    "Another PC on the network can control this PC with the connection code. New PCs need your approval here.",
                 ),
                 &mut allow,
             )
@@ -207,6 +207,8 @@ impl WingetApp {
 
         ui.add_space(16.0);
 
+        self.trusted_card(ui, p);
+
         if allow_changed {
             self.set_remote_allowed(allow);
         }
@@ -249,6 +251,7 @@ impl WingetApp {
             format!("{} is controlling this PC", session.controller),
         );
         let mut end = false;
+        let mut toggle_chat = false;
         tinted_card(ui, p.tint(p.warning), |ui| {
             ui.horizontal(|ui| {
                 // Rechts zuerst, damit ein langer Name den Knopf nie verdrängt.
@@ -265,6 +268,13 @@ impl WingetApp {
                     {
                         end = true;
                     }
+                    let chat = match self.chat.unread {
+                        0 => "Chat".to_string(),
+                        n => format!("Chat ({n})"),
+                    };
+                    if ui.add_enabled(!ending, secondary_button(p, chat)).clicked() {
+                        toggle_chat = true;
+                    }
                     ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         ui.add(egui::Label::new(RichText::new(title).font(semibold(16.0)).color(p.text)).truncate());
@@ -274,6 +284,9 @@ impl WingetApp {
             });
         });
         ui.add_space(14.0);
+        if toggle_chat {
+            self.chat.open = !self.chat.open;
+        }
         if end {
             self.end_remote_session();
         }

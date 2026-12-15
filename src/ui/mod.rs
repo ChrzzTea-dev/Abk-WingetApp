@@ -1,6 +1,7 @@
 //! Oberfläche: Seitenleiste links, Kopfzeile, Seiten und Aktivitätskonsole.
 //! Jede Seite liegt in einer eigenen Datei unter `ui/pages/`.
 
+mod access;
 mod console;
 mod pages;
 pub(crate) mod widgets;
@@ -162,6 +163,9 @@ impl WingetApp {
             self.confirm_clear_dialog(ctx, &p);
         }
 
+        self.chat_window(ctx, &p);
+        self.access_request_dialog(ctx, &p);
+
         self.save_settings_if_changed();
     }
 }
@@ -235,7 +239,7 @@ impl WingetApp {
                     (Page::Packages, self.t("Pakete", "Packages"), None),
                     (Page::Updates, self.t("Updates", "Updates"), Some(update_count)),
                     (Page::History, self.t("Versionshistorie", "Version history"), None),
-                    (Page::Remote, "Remote", None),
+                    (Page::Remote, "Remote", Some(self.remote.unread_chat())),
                     (Page::Settings, self.t("Einstellungen", "Settings"), None),
                 ];
 
@@ -458,5 +462,26 @@ mod tests {
         assert!(app.page == Page::Settings, "Seiten sind nicht mehr gesperrt");
         click(&mut app, &ctx, "Trennen");
         assert!(app.remote_session.as_ref().unwrap().ending);
+    }
+
+    #[test]
+    fn access_request_can_be_denied_but_not_by_a_stray_click() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut app = WingetApp::default();
+        app.access_request = Some(crate::app::AccessRequest {
+            id: 1,
+            controller: "HAUPT-PC".into(),
+            ip: "10.0.0.1".parse().unwrap(),
+            fingerprint: "ab".repeat(32),
+            since: std::time::Instant::now(),
+        });
+        frame(&mut app, &ctx, vec![]);
+        click(&mut app, &ctx, "Immer erlauben");
+        assert!(app.access_request.is_some(), "Knöpfe sind zuerst gesperrt");
+        app.access_request.as_mut().unwrap().since -= Duration::from_secs(2);
+        click(&mut app, &ctx, "Immer erlauben");
+        assert!(app.access_request.is_none());
+        assert!(app.trusted.list().is_empty(), "Anfrage war schon erledigt - nichts merken");
     }
 }

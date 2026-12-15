@@ -5,7 +5,7 @@ use eframe::egui;
 use std::net::IpAddr;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::autostart::{
     autostart_task_exists, install_autostart, remove_autostart, run_autostart_task, AutostartEvent,
@@ -13,6 +13,7 @@ use crate::autostart::{
 use crate::history::{self, HistoryEntry};
 use crate::i18n::{pick, Language};
 use crate::parse::{PackageItem, UpgradeItem};
+use crate::trust::TrustStore;
 use crate::ui::{PackagesTab, Page, RemoteTab};
 use crate::winget::{is_noise_line, visible_part, winget};
 use crate::{agent, protocol, remote_ui, updater};
@@ -89,6 +90,15 @@ pub(crate) struct RemoteSession {
     pub(crate) current: Option<String>,
     /// Hier wurde "Trennen" gedrückt; es läuft nur noch der aktuelle Schritt zu Ende.
     pub(crate) ending: bool,
+}
+
+/// Offene Anfrage eines noch unbekannten Haupt-PCs.
+pub(crate) struct AccessRequest {
+    pub(crate) id: u64,
+    pub(crate) controller: String,
+    pub(crate) ip: IpAddr,
+    pub(crate) fingerprint: String,
+    pub(crate) since: Instant,
 }
 
 /// Name und Version der App (Version kommt aus der Cargo.toml).
@@ -242,6 +252,12 @@ pub(crate) struct WingetApp {
     pub(crate) saved_settings: Option<crate::settings::Settings>,
     /// `Some` = ein Haupt-PC steuert diesen PC -> Hinweis mit "Trennen" oben.
     pub(crate) remote_session: Option<RemoteSession>,
+    /// Ein Haupt-PC wartet auf "Erlauben" oder "Ablehnen".
+    pub(crate) access_request: Option<AccessRequest>,
+    /// Haupt-PCs mit "Immer erlauben" (gemeinsam mit dem Agent).
+    pub(crate) trusted: Arc<crate::trust::TrustStore>,
+    /// Chat mit dem Haupt-PC, der diesen PC steuert.
+    pub(crate) chat: crate::chat::Chat,
 
     // --- Autostart mit Administratorrechten ---
     /// Ist die geplante Aufgabe eingerichtet? `None` = noch nicht geprüft.
@@ -363,6 +379,9 @@ impl Default for WingetApp {
             allow_remote: true,
             saved_settings: None,
             remote_session: None,
+            access_request: None,
+            trusted: Arc::default(),
+            chat: Default::default(),
 
             autostart: None,
             autostart_busy: false,
@@ -389,6 +408,7 @@ impl WingetApp {
         app.egui_ctx = Some(cc.egui_ctx.clone());
         app.app_icon = load_app_icon(&cc.egui_ctx);
         app.load_settings();
+        app.trusted = Arc::new(TrustStore::load(TrustStore::default_path().as_deref()));
         if app.allow_remote {
             app.start_agent();
         }
@@ -438,12 +458,21 @@ impl WingetApp {
         let tx = Mutex::new(self.agent_tx.clone());
         let ctx = self.egui_ctx.clone();
         let notify: agent::Notify = Arc::new(move |event| {
+            // Nicht erst in `poll_agent_events`: Das läuft minimiert nicht.
+            let alert: Option<fn()> = match &event {
+                agent::AgentEvent::Request { .. } => Some(crate::attention::show_window),
+                agent::AgentEvent::Chat { .. } => Some(crate::attention::flash_window),
+                _ => None,
+            };
             let _ = tx.lock().unwrap().send(event);
             if let Some(ctx) = &ctx {
                 ctx.request_repaint();
             }
+            if let Some(alert) = alert {
+                alert();
+            }
         });
-        match agent::start_background(agent::DEFAULT_AGENT_BIND_ADDR, notify) {
+        match agent::start_background(agent::DEFAULT_AGENT_BIND_ADDR, notify, Arc::clone(&self.trusted)) {
             Ok(handle) => self.agent = Some(handle),
             Err(e) => {
                 let text = if e.kind() == std::io::ErrorKind::AddrInUse {
@@ -528,7 +557,48 @@ impl WingetApp {
                         fingerprint,
                     };
                 }
-                agent::AgentEvent::Connected { peer, controller } => {
+                agent::AgentEvent::Request {
+                    id,
+                    peer,
+                    controller,
+                    fingerprint,
+                } => {
+                    self.terminal_lines.push(pick(
+                        lang,
+                        format!("📡 {controller} ({}) möchte diesen PC steuern. Bitte erlauben oder ablehnen.", peer.ip()),
+                        format!("📡 {controller} ({}) wants to control this PC. Please allow or deny.", peer.ip()),
+                    ));
+                    self.access_request = Some(AccessRequest {
+                        id,
+                        controller,
+                        ip: peer.ip(),
+                        fingerprint,
+                        since: Instant::now(),
+                    });
+                }
+                agent::AgentEvent::RequestClosed { id, peer, refused } => {
+                    if self.access_request.as_ref().is_some_and(|r| r.id == id) {
+                        self.access_request = None;
+                    }
+                    if let Some(reason) = refused {
+                        self.terminal_lines.push(pick(
+                            lang,
+                            format!("📡 Keine Verbindung mit {}: {reason}", peer.ip()),
+                            format!("📡 No connection with {}: {reason}", peer.ip()),
+                        ));
+                    }
+                }
+                agent::AgentEvent::Chat { text } => {
+                    self.chat.received(text);
+                    self.chat.open = true;
+                }
+                agent::AgentEvent::Connected {
+                    peer,
+                    controller,
+                    fingerprint,
+                } => {
+                    self.chat.start(&fingerprint);
+                    self.chat.open = false;
                     self.terminal_lines.push(pick(
                         lang,
                         format!(
